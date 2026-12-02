@@ -1,0 +1,101 @@
+name: Desktop release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: ${{ !github.event.deleted }}
+    name: Package ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            extension: tar.gz
+          - os: windows-2025
+            target: windows-x86_64
+            extension: zip
+          - os: macos-15
+            target: macos-arm64
+            extension: zip
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-09-29
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Build release archive
+        shell: bash
+        run: python volna/package_release.py --tag "$RELEASE_TAG" --output "${RUNNER_TEMP}/desktop-release"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: desktop-${{ matrix.target }}
+          path: ${{ runner.temp }}/desktop-release/volna-*-${{ matrix.target }}.${{ matrix.extension }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: desktop-*
+          path: release-assets
+          merge-multiple: true
+      - name: Publish archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          archives=(
+            "release-assets/volna-${version}-linux-x86_64.tar.gz"
+            "release-assets/volna-${version}-windows-x86_64.zip"
+            "release-assets/volna-${version}-macos-arm64.zip"
+          )
+          for archive in "${archives[@]}"; do
+            test -s "$archive"
+          done
+
+          if [[ "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" == true ]]; then
+            gh release upload "$RELEASE_TAG" "${archives[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          else
+            notes=$(cat <<'NOTES'
+          - The Linux archive was built on Ubuntu 24.04.
+          - The Windows executables are unsigned. SmartScreen may prompt on first launch.
+          - Volna.app is ad hoc signed and has no Apple notarization. Gatekeeper may prompt on first launch.
+          NOTES
+            )
+            gh release create "$RELEASE_TAG" "${archives[@]}" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "Volna $version" --generate-notes --notes "$notes"
+          fi
