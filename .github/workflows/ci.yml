@@ -41,6 +41,24 @@ jobs:
           python volna/package_native.py --debug --output "${{ runner.temp }}/volna-native"
           cargo test -p volna --lib --locked native_import::tests::real_converter
 
+  desktop-build:
+    name: Build Volna desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-09-29
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release -p volna --bin volna
+
   quality:
     name: Format, lint, and docs
     runs-on: ubuntu-latest
