@@ -83,7 +83,7 @@ try {
       converterRequests.push(request.url());
   });
   page.on('pageerror', (error) => errors.push(error.message));
-  await page.goto(`${origin}${base}app/`);
+  await page.goto(`${origin}${base}`);
   await page.locator('body[data-workspace-restored="true"]').waitFor({ timeout: 60000 });
   assert.deepEqual(converterRequests, [], 'startup must not request the converter');
   await page.keyboard.press('Tab');

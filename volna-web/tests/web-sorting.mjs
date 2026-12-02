@@ -44,7 +44,7 @@ try {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
-  await page.goto(`${origin}${base}app/`);
+  await page.goto(`${origin}${base}`);
   await page.locator('body[data-workspace-restored="true"]').waitFor({ timeout: 60000 });
   assert.equal(page.workers().length, 4);
   assert.equal(await page.evaluate(() => crossOriginIsolated), true);
@@ -253,7 +253,7 @@ try {
   const staticContext = await browser.newContext();
   await staticContext.addInitScript(() => Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 4 }));
   const staticPage = await staticContext.newPage();
-  await staticPage.goto(`${origin}${base}app/`);
+  await staticPage.goto(`${origin}${base}`);
   await staticPage.locator('body[data-workspace-restored="true"]').waitFor({ timeout: 60000 });
   assert.equal(await staticPage.evaluate(() => crossOriginIsolated), true);
   assert.equal(await staticPage.evaluate(() => !!navigator.serviceWorker.controller), true);
@@ -270,7 +270,7 @@ try {
   const unsupported = await browser.newContext();
   await unsupported.addInitScript(() => { Atomics.waitAsync = undefined; });
   const unsupportedPage = await unsupported.newPage();
-  await unsupportedPage.goto(`${origin}${base}app/`);
+  await unsupportedPage.goto(`${origin}${base}`);
   await unsupportedPage.getByRole('alert').waitFor();
   assert.match(await unsupportedPage.getByRole('alert').innerText(), /Background workers require Atomics.waitAsync/);
   assert.equal(unsupportedPage.workers().length, 0);

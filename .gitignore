@@ -36,16 +36,10 @@ rustc-ice-*.txt
 *.volna.json
 /volna/examples/large_*
 
-# Documentation build
-/docs/node_modules/
-/docs/.astro/
-/docs/dist/
-/docs/test-results/
-/docs/public/assets/volna.svg
-/docs/public/assets/guides/
-/docs/public/viewer/pkg/
-/docs/public/viewer/converter/
-/docs/public/examples/
+# Web app build
+/volna-web/node_modules/
+/volna-web/dist/
+/volna-web/test-results/
 
 /volna-vscode/node_modules/
 /volna-vscode/media/

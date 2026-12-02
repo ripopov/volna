@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Volna Web App</title>
+    <link rel="icon" href="./design-system/assets/volna.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./design-system/styles.css" />
+    <link rel="stylesheet" href="./viewer.css" />
+  </head>
+  <body data-sample="true">
+    <main id="viewer" aria-label="Volna viewer">
+      <div id="viewer-notices">
+        <div id="viewer-status" role="status">
+          <span id="viewer-message">Preparing the Volna viewer…</span>
+          <div id="startup-progress" class="v-progress" role="progressbar" aria-label="Viewer startup progress" aria-valuemin="0" aria-valuemax="100"><span></span></div>
+          <div id="import-progress" class="v-progress" role="progressbar" aria-label="Conversion progress" aria-valuemin="0" aria-valuemax="100" hidden><span></span></div>
+        </div>
+        <div id="viewer-error" role="alert" hidden></div>
+        <nav id="viewer-actions" aria-label="Recording controls">
+          <button class="v-btn v-btn--sm" id="cancel-import" type="button" hidden>Cancel import</button>
+          <button class="v-btn v-btn--sm" id="open-recording" type="button" disabled>Open recording</button>
+          <button class="v-btn v-btn--sm" id="load-sample" type="button" disabled>Load sample</button>
+        </nav>
+      </div>
+      <noscript><p>Enable JavaScript to open recordings in Volna.</p></noscript>
+    </main>
+    <input id="recording-file" type="file" accept=".vtr,.fst,.fst.gz,.kanata,.kanata.gz,.log,.log.gz,.vcd,.vcd.gz" aria-label="Open a local recording" hidden />
+    <script type="module" src="./viewer/host.js"></script>
+  </body>
+</html>

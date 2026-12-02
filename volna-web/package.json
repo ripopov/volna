@@ -1,0 +1,17 @@
+{
+  "name": "volna-web",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test ../volna/tools/build-web.test.mjs tests/*.test.mjs && node tests/web-app.mjs && node tests/web-imports.mjs && node tests/web-sorting.mjs",
+    "test:imports": "node --test tests/conversion.test.mjs && node tests/web-imports.mjs",
+    "test:sorting": "node tests/web-sorting.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.58.2"
+  }
+}

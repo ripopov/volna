@@ -1,7 +1,7 @@
 import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-export const base = `/${(process.env.DOCS_BASE || '/').split('/').filter(Boolean).join('/')}`.replace(/\/$/, '') + '/';
+export const base = `/${(process.env.APP_BASE || '/').split('/').filter(Boolean).join('/')}`.replace(/\/$/, '') + '/';
 
 export async function builtFile(root, path) {
   if (!path.startsWith(base)) throw new Error('outside base');

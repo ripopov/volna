@@ -88,24 +88,10 @@ same `--root` when installing and uninstalling:
 The default prefix is `CARGO_INSTALL_ROOT`, then `CARGO_HOME`, then `~/.cargo`.
 Cargo options such as `--debug` are forwarded to both packages.
 
-## Documentation website
+## Web app
 
-Engineering documentation builds to a static Astro/Starlight website in
-[`docs/`](docs/README.md). It uses Markdown, SVG, build-time Mermaid diagrams,
-and small HTML/JavaScript widgets. The shared
-[Volna design system](docs/design-system/readme.md) also supplies application UI
-tokens and assets.
-
-```sh
-cd docs
-npm ci
-npx playwright install chromium
-npm run build
-npm run preview
-```
-
-The output is `docs/dist/`. See the docs README for checks, browser verification,
-and hosting under a URL prefix.
+[Open Volna in your browser](https://ripopov.github.io/volna/). See the
+[web app guide](volna-web/README.md) for local builds and browser tests.
 
 ## License
 

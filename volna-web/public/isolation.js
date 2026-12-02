@@ -9,10 +9,6 @@ function waitForLoad() {
 
 export async function ensureIsolation() {
   if (crossOriginIsolated) return;
-  if (window.top !== window) {
-    // The top-level page must reload into isolation before any iframe can share memory.
-    return new Promise(() => {});
-  }
   if (!isSecureContext || !navigator.serviceWorker) {
     throw new Error('Background workers require HTTPS and cross-origin isolation.');
   }
@@ -42,7 +38,4 @@ export async function ensureIsolation() {
 
 if (crossOriginIsolated && history.state?.volnaIsolationReload) {
   try { history.replaceState({ ...history.state, volnaIsolationReload: false }, ''); } catch {}
-}
-if (document.querySelector('iframe[title="Interactive Volna sample recording"]')) {
-  ensureIsolation().catch(error => console.error(error.message));
 }

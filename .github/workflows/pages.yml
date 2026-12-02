@@ -1,18 +1,18 @@
-name: Documentation
+name: Web App
 
 on:
   push:
     branches: [main]
-    paths: ['docs/**', 'vtr', 'volna-trace/**', 'volna-server/README.md', 'volna-core/**', 'volna/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', '.agents/**', '.github/workflows/docs.yml']
+    paths: ['volna-web/**', 'docs/design-system/**', 'vtr', 'volna-trace/**', 'volna-core/**', 'volna/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', '.github/workflows/pages.yml']
   pull_request:
-    paths: ['docs/**', 'vtr', 'volna-trace/**', 'volna-server/README.md', 'volna-core/**', 'volna/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', '.agents/**', '.github/workflows/docs.yml']
+    paths: ['volna-web/**', 'docs/design-system/**', 'vtr', 'volna-trace/**', 'volna-core/**', 'volna/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', '.github/workflows/pages.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: docs-${{ github.ref }}
+  group: pages-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -21,11 +21,9 @@ jobs:
     timeout-minutes: 45
     defaults:
       run:
-        working-directory: docs
+        working-directory: volna-web
     env:
-      ASTRO_TELEMETRY_DISABLED: '1'
-      DOCS_BASE: /volna/
-      DOCS_SITE: https://ripopov.github.io
+      APP_BASE: /volna/
     steps:
       - uses: actions/checkout@v5
         with:
@@ -34,7 +32,7 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: docs/package-lock.json
+          cache-dependency-path: volna-web/package-lock.json
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-09-29
@@ -44,36 +42,35 @@ jobs:
         working-directory: .
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - run: npm run check
       - run: npm run build
       - run: npm test
       - name: Upload browser verification report
         uses: actions/upload-artifact@v6
-        if: ${{ always() && hashFiles('docs/test-results/report.json') != '' }}
+        if: ${{ always() && hashFiles('volna-web/test-results/report.json') != '' }}
         with:
-          name: docs-browser-verification
-          path: docs/test-results/report.json
+          name: web-app-browser-verification
+          path: volna-web/test-results/report.json
           retention-days: 3
           if-no-files-found: error
       - name: Upload browser screenshots on failure
         uses: actions/upload-artifact@v6
-        if: ${{ failure() && hashFiles('docs/test-results/**/*.png') != '' }}
+        if: ${{ failure() && hashFiles('volna-web/test-results/**/*.png') != '' }}
         with:
-          name: docs-browser-screenshots
-          path: docs/test-results/**/*.png
+          name: web-app-browser-screenshots
+          path: volna-web/test-results/**/*.png
           retention-days: 3
           if-no-files-found: error
       - uses: actions/upload-artifact@v6
         with:
-          name: volna-static-docs
-          path: docs/dist/
+          name: volna-web-app
+          path: volna-web/dist/
           retention-days: 3
           if-no-files-found: error
       - name: Upload Pages artifact
         if: github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v5
         with:
-          path: docs/dist/
+          path: volna-web/dist/
 
   deploy:
     if: github.ref == 'refs/heads/main'
@@ -88,6 +85,6 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/configure-pages@v6
-      - name: Deploy documentation
+      - name: Deploy web app
         id: deployment
         uses: actions/deploy-pages@v5
