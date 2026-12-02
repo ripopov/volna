@@ -1434,11 +1434,12 @@ impl Workspace {
         match themes {
             Ok(themes) => crate::theme::install_themes(themes, cx),
             Err(error) => {
-                self.app
-                    .report_workspace_error(format!("Theme '{name}': {error:#}; using Volna"));
+                self.app.report_workspace_error(format!(
+                    "Theme '{name}': {error:#}; using Volna Islands Dark"
+                ));
                 let fallback =
-                    volna_core::theme::builtin::resolve(volna_core::theme::builtin::VOLNA, dark)
-                        .expect("volna is built in");
+                    volna_core::theme::builtin::resolve(volna_core::theme::builtin::DEFAULT, dark)
+                        .expect("the default theme is built in");
                 crate::theme::install_themes(fallback, cx);
             }
         }

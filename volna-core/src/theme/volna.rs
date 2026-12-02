@@ -1,4 +1,4 @@
-//! Volna Dark and Volna Light, the default viewer themes.
+//! Volna's built-in flat and islands palettes.
 
 use std::collections::HashMap;
 

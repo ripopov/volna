@@ -66,7 +66,10 @@ pub fn init_app(cx: &mut App) {
     table_panel::init(cx);
     table_filters::init(cx);
     table_columns::init(cx);
-    theme::set(theme::CoreTheme::volna(true), cx);
+    let default_theme =
+        volna_core::theme::builtin::resolve(volna_core::theme::builtin::DEFAULT, true)
+            .expect("the default theme is built in");
+    theme::set_themes(default_theme, cx);
     if let Err(e) = assets::load_fonts(cx) {
         log::warn!("failed to load bundled fonts: {e:#}");
     }

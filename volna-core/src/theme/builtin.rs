@@ -37,6 +37,7 @@ pub const VOLNA_MIXED: &str = "volna-mixed";
 pub const VOLNA_ISLANDS_DARK: &str = "volna-islands-dark";
 pub const VOLNA_ISLANDS_LIGHT: &str = "volna-islands-light";
 pub const ONE_DARK: &str = "one-dark";
+pub const DEFAULT: &str = VOLNA_ISLANDS_DARK;
 
 const CODED: [(&str, &str); 7] = [
     (VOLNA, "Volna"),

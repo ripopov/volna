@@ -49,7 +49,7 @@ try {
   assert.equal(page.workers().length, 4);
   assert.equal(await page.evaluate(() => crossOriginIsolated), true);
   // The complete typed million-row track exceeds the default per-object cap.
-  await settings({ 'memory.objectMiB': 512 });
+  await settings({ 'memory.objectMiB': 512, 'appearance.theme': 'volna-dark' });
   await page.locator('#recording-file').setInputFiles(fixture);
   await page.locator('body[data-local-trace-opened="rows.vtr"]').waitFor({ timeout: 60000 });
   const workspace = JSON.parse(await readFile(new URL('../../volna/examples/landing-page.volna.json', import.meta.url)));

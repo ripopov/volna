@@ -331,7 +331,7 @@ pub static REGISTRY: &[Spec] = &[
             "vscode",
         ],
         kind: Kind::Theme,
-        default: Literal::Text(crate::theme::builtin::VOLNA_DARK),
+        default: Literal::Text(crate::theme::builtin::DEFAULT),
         apply: Apply::Live,
         hosts: Hosts::NATIVE_WEB,
     },
