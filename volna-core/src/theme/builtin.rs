@@ -117,6 +117,15 @@ mod tests {
                     for fill in [style.tab, style.active_tab] {
                         assert!(contrast(t.panel.text, fill) >= 4.5, "{id}");
                     }
+                    assert!(contrast(t.panel.text_muted, style.tab) >= 4.5, "{id}");
+                    assert!(
+                        contrast(style.active_tab, style.tab) >= 1.2,
+                        "{id}: focused and unfocused tabs must separate in luminance"
+                    );
+                    assert!(
+                        (style.active_tab.to_oklab()[0] - style.tab.to_oklab()[0]).abs() >= 0.05,
+                        "{id}: focused and unfocused tabs must separate perceptually"
+                    );
                     for pair in style.ocean.windows(2) {
                         for step in 0..=10 {
                             let horizontal = over(pair[1].with_alpha(step as f32 / 10.), pair[0]);

@@ -116,8 +116,14 @@ pub(crate) fn render(
                             .inset(),
                     ])
                 })
-                .when(!active, |tab| {
-                    tab.hover(move |s| s.bg(t.hover.bg).text_color(t.panel.text))
+                .when(!(active && focused), |tab| {
+                    tab.hover(move |s| {
+                        if active {
+                            s.text_color(t.panel.text)
+                        } else {
+                            s.bg(t.hover.bg).text_color(t.panel.text)
+                        }
+                    })
                 })
                 .on_key_down({
                     let group = group.clone();
@@ -145,12 +151,21 @@ pub(crate) fn render(
                 .child(title)
                 .border_0()
                 .map(|tab| match t.islands {
-                    Some(_) => tab.rounded(t.px(4.)),
+                    Some(_) => tab
+                        .rounded(t.px(4.))
+                        .border_1()
+                        .border_color(if active && focused {
+                            t.border_focused.opacity(0.35)
+                        } else {
+                            gpui_kit::transparent_black()
+                        }),
                     None => tab
                         .rounded_none()
                         .border_b_2()
                         .border_color(if active && focused {
                             t.border_focused
+                        } else if active {
+                            t.border
                         } else {
                             gpui_kit::transparent_black()
                         }),
@@ -162,10 +177,13 @@ pub(crate) fn render(
                 } else {
                     gpui_kit::transparent_black()
                 })
-                .text_color(if active {
+                .text_color(if active && focused {
                     t.panel.text
                 } else {
                     t.panel.text_muted
+                })
+                .when(active && focused && t.islands.is_some(), |tab| {
+                    tab.font_weight(gpui_kit::FontWeight::MEDIUM)
                 })
                 .when(active && t.islands.is_none(), |tab| {
                     tab.font_weight(gpui_kit::FontWeight::SEMIBOLD)
