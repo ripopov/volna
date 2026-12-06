@@ -2,8 +2,9 @@
 
 pub(crate) mod formula;
 mod sampling;
-pub(crate) use sampling::sampling_only_aliases;
-pub use sampling::{capture_expression, input_change_expression};
+pub(crate) use sampling::default_capture;
+pub use sampling::{CaptureMode, SamplingControls};
+pub(crate) use sampling::{ResolvedSampling, SamplingExpression};
 mod search;
 pub use search::{RecordedMatch, RecordedSearch};
 mod jobs;
@@ -14,7 +15,7 @@ pub use formula::engine::{
 };
 pub use formula::language;
 pub use formula::{Program, ResultKind, Type as FormulaType, UnknownPolicy};
-pub(crate) use jobs::Computations;
+pub(crate) use jobs::{ClockLoading, Computations};
 pub use jobs::{ComputationStatus, DerivedOutput, Key, MeasurementResult, MeasurementTable};
 
 use crate::{
@@ -181,17 +182,18 @@ pub struct Definition {
 }
 impl Definition {
     pub fn validate(&self, inputs: &[Input]) -> Result<SignalShape> {
-        self.validate_program(inputs)
+        self.validate_name()?;
+        self.calculation(inputs)
             .map(|program| program.output.shape())
     }
-    fn validate_program(&self, inputs: &[Input]) -> Result<Arc<formula::Program>> {
+    fn validate_name(&self) -> Result<()> {
         ensure!(
             !self.name.trim().is_empty()
                 && self.name.len() <= 256
                 && !self.name.chars().any(char::is_control),
             "Use a name of 1–256 bytes without control characters."
         );
-        self.calculation(inputs)
+        Ok(())
     }
     pub(crate) fn calculation(&self, inputs: &[Input]) -> Result<Arc<formula::Program>> {
         let Operation::Formula { expression, .. } = &self.operation;
@@ -236,17 +238,12 @@ pub struct Draft {
     pub scope: MeasurementScope,
 }
 impl Draft {
-    pub fn definition(
-        &self,
-        saved_range: (u64, u64),
-        base: crate::wave::timeline::TimeBase<'_>,
-        inputs: &[Input],
-    ) -> Result<Definition> {
+    pub(crate) fn initial_definition(&self, doc: &crate::Document) -> Result<Definition> {
         let operation = Operation::Formula {
             expression: self.formula.clone(),
             settings: FormulaSettings {
-                default_step: duration(&self.interval, base).context("Default step")?,
-                saved_range,
+                default_step: duration(&self.interval, doc.time_base()).context("Default step")?,
+                saved_range: doc.limits(),
                 scope: self.scope.clone(),
                 unknown: if self.skip_unknown {
                     UnknownPolicy::Skip
@@ -255,19 +252,12 @@ impl Draft {
                 },
             },
         };
-        let mut definition = Definition {
+        Ok(Definition {
             id: FormulaId::default(),
             revision: 0,
             name: self.name.trim().into(),
             operation,
-        };
-        let program = definition.validate_program(inputs)?;
-        if program.kind != ResultKind::ScalarMeasurement {
-            let Operation::Formula { settings, .. } = &mut definition.operation;
-            // Retain the measurement scope in the draft for switching back to a measurement.
-            settings.scope = MeasurementScope::WholeRange;
-        }
-        Ok(definition)
+        })
     }
     #[must_use]
     pub fn calculation_changed(&self, other: &Self) -> bool {
@@ -288,6 +278,7 @@ pub enum Command {
     Pin,
     Unpin(usize),
     SampleOnInputChanges,
+    SampleOnScopeClock,
     Sample {
         var: Traced<VarId>,
         mode: crate::sampling::SamplingMode,
@@ -322,6 +313,7 @@ pub(crate) enum EditorTool {
 }
 
 pub(crate) enum DraftPreview {
+    WaitingForClock,
     Idle,
     Active(Option<Key>),
     Stopped,
@@ -452,8 +444,13 @@ impl Editor {
     pub(crate) fn preview_key(&self) -> Option<&Key> {
         match &self.preview {
             DraftPreview::Active(key) => key.as_ref(),
-            DraftPreview::Idle | DraftPreview::Stopped => None,
+            DraftPreview::Idle | DraftPreview::Stopped | DraftPreview::WaitingForClock => None,
         }
+    }
+
+    #[must_use]
+    pub fn waiting_for_clock(&self) -> bool {
+        matches!(self.preview, DraftPreview::WaitingForClock)
     }
 
     #[must_use]
@@ -468,18 +465,6 @@ impl Editor {
 
     pub fn inputs(&self, doc: &crate::Document) -> Result<Vec<Input>> {
         self.bindings.iter().map(|b| b.resolve(doc)).collect()
-    }
-
-    pub fn definition(
-        &self,
-        saved_range: (u64, u64),
-        base: crate::wave::timeline::TimeBase<'_>,
-        inputs: &[Input],
-    ) -> Result<Definition> {
-        let mut definition = self.draft.definition(saved_range, base, inputs)?;
-        definition.id = self.definition_id;
-        definition.revision = self.definition_revision;
-        Ok(definition)
     }
 }
 pub(crate) fn input_domain(inputs: &[Input], doc: &crate::Document) -> Result<(u64, u64)> {

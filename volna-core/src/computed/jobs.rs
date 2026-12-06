@@ -80,8 +80,24 @@ enum ResolvedScope {
     Table(Vec<(u64, u64)>),
 }
 
+// Jobs share one immutable timeline per load. Its identity distinguishes a reloaded or retimed trace.
+#[derive(Clone, Debug)]
+struct Timeline(Arc<crate::clock::ClockTimeline>);
+impl PartialEq for Timeline {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for Timeline {}
+impl std::hash::Hash for Timeline {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
+    clock: Option<Timeline>,
     pub generation: u64,
     domain: (u64, u64),
     pub(crate) inputs: Vec<KeyInput>,
@@ -104,6 +120,15 @@ pub(crate) struct KeyInput {
     pub alias: String,
     pub domain: (u64, u64),
 }
+
+#[derive(Debug)]
+pub(crate) struct ClockLoading;
+impl std::fmt::Display for ClockLoading {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Scope clock is loading.")
+    }
+}
+impl std::error::Error for ClockLoading {}
 
 impl Key {
     #[must_use]
@@ -143,23 +168,85 @@ impl Key {
         result
     }
 
+    pub(crate) fn from_editor(
+        doc: &crate::Document,
+        inputs: &[Input],
+        editor: &super::Editor,
+    ) -> anyhow::Result<(Definition, Self)> {
+        let inputs = live_inputs(doc, inputs)?;
+        let sampled = super::ResolvedSampling::new(doc, &editor.draft.formula, &inputs)?;
+        let mut definition = editor.draft.initial_definition(doc)?;
+        definition.validate_name()?;
+        definition.id = editor.definition_id;
+        definition.revision = editor.definition_revision;
+        let super::Operation::Formula {
+            expression,
+            settings,
+        } = &mut definition.operation;
+        if let Some(replacement) = sampled.expression {
+            *expression = replacement;
+        }
+        if sampled.program.kind != ResultKind::ScalarMeasurement {
+            settings.scope = MeasurementScope::WholeRange;
+        }
+        let mut stack = Vec::new();
+        if definition.id.0 != 0 {
+            stack.push(definition.id);
+        }
+        let key = Self::resolved(
+            doc,
+            &inputs,
+            sampled.program,
+            settings,
+            sampled.clock,
+            &mut stack,
+        )?;
+        Ok((definition, key))
+    }
+
     fn new_inner(
         doc: &crate::Document,
         inputs: &[Input],
         definition: &Definition,
         stack: &mut Vec<crate::computed::FormulaId>,
     ) -> anyhow::Result<Self> {
-        use anyhow::Context;
         let inputs = live_inputs(doc, inputs)?;
         let super::Operation::Formula {
             expression,
             settings,
         } = &definition.operation;
-        let calculation = doc.formula_programs.parse(
-            expression,
-            super::input_types(&inputs)?,
-            super::input_captures(&inputs)?,
-        )?;
+        let sampled = super::ResolvedSampling::new(doc, expression, &inputs)?;
+        Self::resolved(
+            doc,
+            &inputs,
+            sampled.program,
+            settings,
+            sampled.clock,
+            stack,
+        )
+    }
+
+    fn resolved(
+        doc: &crate::Document,
+        inputs: &[Input],
+        calculation: Arc<super::Program>,
+        settings: &super::FormulaSettings,
+        source: Option<Traced<volna_trace::data::source::ClockSource>>,
+        stack: &mut Vec<crate::computed::FormulaId>,
+    ) -> anyhow::Result<Self> {
+        let clock = if let Some(source) = source {
+            let clock = doc
+                .clocks
+                .by_source(source)
+                .context("Scope clock is unavailable.")?;
+            match &clock.state {
+                crate::clock::ClockState::Ready(t) => Some(Timeline(t.clone())),
+                crate::clock::ClockState::Failed(e) => anyhow::bail!("Scope clock: {e}"),
+                crate::clock::ClockState::Loading => return Err(ClockLoading.into()),
+            }
+        } else {
+            None
+        };
         let mut key_inputs = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
             let used = calculation.uses_input(index);
@@ -219,6 +306,7 @@ impl Key {
         );
         let scope = resolve_scope(doc, settings, calculation.kind, domain)?;
         Ok(Self {
+            clock,
             generation: doc.generation(),
             domain,
             inputs: key_inputs,
@@ -302,6 +390,7 @@ impl Key {
             })
             .collect::<Vec<_>>();
         let options = super::EvaluationOptions {
+            scope_clock: self.clock.as_ref().map(|t| t.0.as_ref()),
             saved_range: self.saved_range,
             default_step: self.default_step,
             time_base: crate::wave::timeline::TimeBase {

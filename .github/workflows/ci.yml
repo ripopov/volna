@@ -32,6 +32,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Generate the Volna scope-clock fixture with the C++ writer
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install --no-install-recommends -y zlib1g-dev liblz4-dev libzstd-dev
+          cmake -S vtr/vtr-cpp -B "$RUNNER_TEMP/vtr-cpp" -DBUILD_TESTING=OFF
+          cmake --build "$RUNNER_TEMP/vtr-cpp" --target vtr_relationships --parallel 2
+          "$RUNNER_TEMP/vtr-cpp/vtr_relationships" volna-core/tests/fixtures/relationships.vtr
       - run: cargo test --workspace --locked
       - run: cargo check --workspace --all-targets --locked
       - name: Package native viewer and test automatic imports

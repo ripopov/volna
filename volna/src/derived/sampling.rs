@@ -79,18 +79,11 @@ impl DerivedEditor {
         let Some(editor) = &ws.app.derived_editor else {
             return div().into_any_element();
         };
-        let current = editor.sampling(&ws.app.doc);
-        let custom = current.is_none() && editor.draft.formula.contains('@');
-        let label = current.as_ref().map_or_else(
-            || {
-                if custom {
-                    "Custom sampling · edit expression".into()
-                } else {
-                    "@* · Any input change".into()
-                }
-            },
-            volna_core::sampling::SamplingChoice::label,
-        );
+        use volna_core::computed::CaptureMode;
+        let controls = editor.sampling_controls(&ws.app.doc);
+        let scope_clock = controls
+            .scope_clock
+            .map(|name| format!("Scope clock · {name}"));
         let choices: Vec<_> = ws
             .app
             .doc
@@ -104,6 +97,19 @@ impl DerivedEditor {
                 )
             })
             .collect();
+        let uses_scope = controls.mode == CaptureMode::ScopeClock;
+        let input_changes = controls.mode == CaptureMode::InputChanges;
+        let label = match &controls.mode {
+            CaptureMode::ScopeClock => scope_clock.clone().unwrap_or_else(|| "Scope clock".into()),
+            CaptureMode::Signal(choice) => choice.label(),
+            CaptureMode::Unresolved => "Choose a sampling trigger".into(),
+            CaptureMode::InputChanges => "@* · Any input change".into(),
+            CaptureMode::Custom => "Custom sampling · edit expression".into(),
+        };
+        let current = match controls.mode {
+            CaptureMode::Signal(choice) => Some(choice),
+            _ => None,
+        };
         let is_default = current
             .as_ref()
             .is_some_and(|c| ws.app.doc.sampling.default_for(c.trace) == Some(c));
@@ -122,6 +128,14 @@ impl DerivedEditor {
                     let view = cx.entity().downgrade();
                     move |mut menu, window, cx| {
                         menu = menu.scrollable(true).max_h((window.viewport_size().height - theme(cx).px(16.0)).max(px(0.0)));
+                        if let Some(label) = scope_clock.clone() {
+                            let scope_view = view.clone();
+                            menu = menu.item(PopupMenuItem::new(label).checked(uses_scope).on_click(move |_, window, cx| {
+                                drop(scope_view.update(cx, |view, cx| {
+                                    view.set_sampling(DerivedCommand::SampleOnScopeClock, window, cx);
+                                }));
+                            }));
+                        }
                         let input_changes_view = view.clone();
                         menu = menu
                             .item(
@@ -132,7 +146,7 @@ impl DerivedEditor {
                                         .aria_label("@* · Any input change")
                                         .child("@* · Any input change")
                                 })
-                                .checked(current.is_none() && !custom)
+                                .checked(input_changes)
                                 .on_click(move |_, window, cx| {
                                     drop(input_changes_view.update(cx, |view, cx| {
                                         view.set_sampling(

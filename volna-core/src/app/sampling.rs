@@ -55,8 +55,8 @@ impl App {
         inputs: &mut Vec<Input>,
         choice: &SamplingChoice,
     ) -> Result<()> {
-        let sampling_aliases = crate::computed::sampling_only_aliases(&draft.formula)?;
-        inputs.retain(|input| !sampling_aliases.contains(&input.alias));
+        let parsed = crate::computed::SamplingExpression::parse(&draft.formula)?;
+        inputs.retain(|input| !parsed.trigger_only(&input.alias));
         let var = choice
             .resolve(&self.doc)
             .context("Sampling signal is unavailable; choose another signal.")?;
@@ -79,7 +79,7 @@ impl App {
             inputs.push(input);
             alias
         };
-        draft.formula = crate::computed::capture_expression(&draft.formula, choice.mode, &alias)?;
+        draft.formula = parsed.sample_values(&choice.mode.trigger(&alias))?;
         crate::computed::Program::with_bindings(&draft.formula, inputs)?;
         Ok(())
     }

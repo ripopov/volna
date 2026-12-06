@@ -366,7 +366,13 @@ fn scope_addition_includes_every_member_kind_and_preserves_group_depths() {
                 return var.with(Member::Var(var.item));
             }
             WaveRow::Lane(lane) => lane.track().unwrap(),
-            WaveRow::Clock(clock) => app.doc.clocks.find(&clock.key).unwrap().generator(),
+            WaveRow::Clock(clock) => app
+                .doc
+                .clocks
+                .find(&clock.key)
+                .unwrap()
+                .generator()
+                .unwrap(),
             WaveRow::Group(_) => panic!("expected a track row"),
         };
         let generator = app

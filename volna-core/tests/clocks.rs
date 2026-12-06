@@ -957,7 +957,12 @@ fn clocks_load_through_the_remote_protocol_like_any_track() {
     use volna_core::remote::client::RemoteClient;
     use volna_trace::remote::memory::MemoryBudget;
     use volna_trace::remote::transport::{read_packet, write_packet};
-    let local = fixture();
+    let local = OpenSpec::Bytes {
+        name: "feature_showcase.vtr".into(),
+        bytes: include_bytes!("../../volna/examples/feature_showcase.vtr").to_vec(),
+    }
+    .open()
+    .unwrap();
     let (client_end, server_end) = UnixStream::pair().unwrap();
     for socket in [&client_end, &server_end] {
         socket
@@ -1029,27 +1034,23 @@ fn clocks_load_through_the_remote_protocol_like_any_track() {
             .session(TraceId::A)
             .is_some_and(|s| s.remote_id() == Some(7))
     );
-    let remote = app
-        .doc
-        .clocks
-        .find(&a("top.core_clk".to_owned()))
-        .unwrap()
-        .timeline()
-        .unwrap()
-        .clone();
-    let mut local_app = App::new();
-    local_app.set_session(local);
-    complete_pending(&mut local_app);
-    let expected = local_app
-        .doc
-        .clocks
-        .find(&a("top.core_clk".to_owned()))
-        .unwrap()
-        .timeline()
-        .unwrap()
-        .clone();
-    assert_eq!(remote.edge_count(), core_edges().len() as u64);
-    assert_eq!(remote.stretches(), expected.stretches());
+    for (path, first_edges) in [
+        ("soc.cpu.thread0.instructions", [8, 16, 24]),
+        ("soc.cpu.thread0.speculative", [4, 12, 20]),
+        ("soc.dma.memory_bus.read", [8, 20, 32]),
+    ] {
+        let track = local
+            .tracks()
+            .iter()
+            .find(|t| t.path.join(".") == path)
+            .unwrap()
+            .id;
+        let clock = app.doc.clocks.linked(a(track)).unwrap().timeline().unwrap();
+        assert_eq!(
+            clock.edges_in((0, first_edges[2])).collect::<Vec<_>>(),
+            first_edges
+        );
+    }
     write_packet(
         &mut stream,
         &volna_trace::remote::transport::Packet {
@@ -1692,4 +1693,56 @@ fn sub_pixel_bursts_of_a_gated_clock_draw_a_band() {
         "the bursts shade the row: {band} of {} px",
         layout.waves.width()
     );
+}
+
+#[test]
+fn signal_ruler_key_survives_trace_regeneration_with_new_signal_ids() {
+    let mut saved_key = None;
+    for regenerated in [false, true] {
+        let file = tempfile::Builder::new().suffix(".vtr").tempfile().unwrap();
+        let mut writer = vtr::Writer::create(file.path()).unwrap();
+        let top = writer
+            .scope_with(
+                vtr::SourceOptions::new("top", None),
+                vtr::ScopeType::Module,
+                "",
+            )
+            .unwrap();
+        let mut bit = |name| {
+            writer
+                .signal(
+                    vtr::SourceOptions::new(name, Some(top)),
+                    vtr::SignalKind::Bits {
+                        width: 1,
+                        states: 2,
+                    },
+                    vtr::VarType::Wire,
+                    vtr::Direction::Implicit,
+                )
+                .unwrap()
+        };
+        if regenerated {
+            bit("extra");
+        }
+        let clock = bit("clk");
+        writer
+            .set_default_signal_clock(top, clock, vtr::ClockEdge::Posedge)
+            .unwrap();
+        writer.emit_u64(clock, 0).unwrap();
+        writer.advance_time(3).unwrap();
+        writer.emit_u64(clock, 1).unwrap();
+        writer.close().unwrap();
+        let mut app = App::new();
+        app.set_session(OpenSpec::Path(file.path().into()).open().unwrap());
+        complete_pending(&mut app);
+        let key = saved_key.get_or_insert_with(|| app.doc.clocks.iter().next().unwrap().key());
+        let timeline = app
+            .doc
+            .clocks
+            .find(key)
+            .expect("saved ruler")
+            .timeline()
+            .unwrap();
+        assert_eq!(timeline.edges_in((0, 3)).collect::<Vec<_>>(), [3]);
+    }
 }

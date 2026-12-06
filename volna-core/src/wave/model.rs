@@ -534,7 +534,8 @@ impl RowKey {
             WaveRow::Clock(clock) => doc
                 .clocks
                 .find(&clock.key)
-                .map(|c| Self::Track(c.generator())),
+                .and_then(crate::clock::Clock::generator)
+                .map(Self::Track),
             _ => None,
         }
     }
@@ -1932,7 +1933,8 @@ impl WaveModel {
                 Err(error) => {
                     row.history = None;
                     row.measurement = None;
-                    row.error = Some(format!("{error:#}"));
+                    row.error = (!error.is::<crate::computed::ClockLoading>())
+                        .then(|| format!("{error:#}"));
                     continue;
                 }
             };

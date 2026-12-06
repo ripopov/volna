@@ -234,7 +234,14 @@ pub fn scope_pages<'a>(h: &'a Hierarchy, sizes: &'a ScopeSizes) -> impl Iterator
         let mut builder = ColumnBuilder::default();
         for &id in &ids {
             let s = h.scope(id as usize);
-            builder.push_scope(s.name, s.kind, s.component, s.parent, s.description);
+            builder.push_scope(
+                s.name,
+                s.kind,
+                s.component,
+                s.parent,
+                s.description,
+                s.default_clock,
+            );
         }
         let sizes = ids
             .iter()
@@ -380,6 +387,15 @@ impl PageDecoder {
                             c[3][i] == NONE || c[3][i] < page.ids[i],
                             "invalid hierarchy parent reference"
                         );
+                        if let Some(clock) =
+                            crate::data::hierarchy_columns::clock_source(c[5][i], c[6][i])?
+                            && let Some(signal) = clock.signal()
+                        {
+                            anyhow::ensure!(
+                                (signal.0 as usize) < total_signals,
+                                "invalid scope clock signal"
+                            );
+                        }
                         let size = page.sizes[i];
                         anyhow::ensure!(
                             size.scopes > 0
@@ -466,6 +482,8 @@ impl HierarchySource for RemoteHierarchy {
         let i = position % PAGE_ENTRIES;
         let c = &p.columns;
         ScopeView {
+            default_clock: crate::data::hierarchy_columns::clock_source(c[5][i], c[6][i])
+                .expect("validated clock"),
             description: p.name(c[4][i]),
             name: p.name(c[0][i]),
             kind: p.name(c[1][i]),
@@ -617,10 +635,12 @@ impl Assembly {
                     }
                 }
                 links.roots.try_reserve_exact(roots)?;
+                let mut has_default_clocks = false;
                 for p in &assembly.scopes {
                     for i in 0..p.rows() {
                         r.checkpoint().await;
                         let parent = p.columns[3][i];
+                        has_default_clocks |= p.columns[5][i] != 0;
                         let id = p.ids[i] as usize;
                         anyhow::ensure!(
                             scope_positions[id] == NONE,
@@ -745,6 +765,7 @@ impl Assembly {
                 assembly.reservations.push(index_owner);
                 let ownership = Arc::new(assembly.reservations);
                 let hierarchy = Hierarchy {
+                    has_default_clocks,
                     enum_tables: Arc::new(assembly.header.enum_tables),
                     source: Arc::new(RemoteHierarchy {
                         scopes: assembly.scopes,

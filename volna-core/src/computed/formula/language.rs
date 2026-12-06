@@ -172,6 +172,18 @@ impl Syntax {
             .map(|token| &self.expression[token.range.clone()])
     }
 
+    pub(crate) fn is_grouped(&self, range: Range<usize>) -> bool {
+        let first = self
+            .tokens
+            .partition_point(|token| token.range.start < range.start);
+        self.matching_paren(first).is_some_and(|last| {
+            self.tokens[last].range.end <= range.end
+                && self.expression[self.tokens[last].range.end..range.end]
+                    .trim()
+                    .is_empty()
+        })
+    }
+
     fn matching_paren(&self, open: usize) -> Option<usize> {
         if self.token_text(open) != Some("(") {
             return None;
@@ -302,7 +314,7 @@ fn scan(expression: &str) -> Vec<SyntaxToken> {
             let word = &expression[start..at];
             if expression[at..].trim_start().starts_with('(') && is_function(word) {
                 TokenKind::Function
-            } else if matches!(word, "true" | "false" | "posedge") {
+            } else if matches!(word, "true" | "false" | "posedge" | "scope_clock") {
                 TokenKind::Keyword
             } else {
                 TokenKind::Identifier

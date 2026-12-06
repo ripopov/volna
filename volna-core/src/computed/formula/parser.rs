@@ -1,6 +1,6 @@
 use super::{
-    Binary, Duration, DurationUnit, MAX_DEPTH, MAX_NODES, Node, NodeKind, Program, Reduction,
-    ResultKind, Trigger, Type, TypedNode, Unary, UnknownPolicy, Warmup,
+    Binary, Duration, DurationUnit, InputUse, MAX_DEPTH, MAX_NODES, Node, NodeKind, Program,
+    Reduction, ResultKind, Trigger, Type, TypedNode, Unary, UnknownPolicy, Warmup,
 };
 use anyhow::{Context, Result, bail, ensure};
 
@@ -151,7 +151,7 @@ pub(super) fn parse(
         nodes: Vec::new(),
         inputs,
         captured,
-        used_inputs: vec![false; inputs.len()],
+        usage: vec![InputUse::Unused; inputs.len()],
     };
     let result = (|| {
         let root = parser.expression(0)?;
@@ -175,7 +175,7 @@ pub(super) fn parse(
             output: root.ty,
             kind,
             nodes: std::mem::take(&mut parser.nodes),
-            used_inputs: std::mem::take(&mut parser.used_inputs),
+            inputs: std::mem::take(&mut parser.usage),
         })
     })();
     result.map_err(|error| {
@@ -200,7 +200,7 @@ struct Parser<'a> {
     nodes: Vec<TypedNode>,
     inputs: &'a [(String, Type)],
     captured: &'a [bool],
-    used_inputs: Vec<bool>,
+    usage: Vec<InputUse>,
 }
 
 #[derive(Clone, Copy)]
@@ -267,24 +267,37 @@ impl Parser<'_> {
             "A scalar result cannot be captured."
         );
         let trigger = match self.tokens.get(self.at).cloned() {
+            Some(Token::Operator("*")) => {
+                self.at += 1;
+                None
+            }
+            Some(Token::Identifier(name)) if name == "scope_clock" => {
+                self.at += 1;
+                Some(Trigger::ScopeClock)
+            }
             Some(Token::Duration(duration)) => {
                 self.at += 1;
-                Trigger::Periodic(duration)
+                Some(Trigger::Periodic(duration))
             }
             Some(Token::Identifier(name)) if name == "posedge" => {
                 self.at += 1;
-                Trigger::Posedge(self.clock(depth)?)
+                Some(Trigger::Posedge(self.clock(depth)?))
             }
             Some(Token::Identifier(name)) => {
                 self.at += 1;
-                Trigger::Changes(self.clock_named(&name, false)?)
+                Some(Trigger::Changes(self.clock_named(&name, false)?))
             }
-            _ => bail!("Expected a duration, posedge clock, or bound signal after '@'."),
+            _ => bail!(
+                "Expected a duration, 'posedge' followed by a clock, a bound signal, 'scope_clock', or '*' after '@'."
+            ),
         };
         ensure!(
             !matches!(self.tokens.get(self.at), Some(Token::Capture)),
             "Only one '@' suffix is allowed at an expression level."
         );
+        let Some(trigger) = trigger else {
+            return Ok(value);
+        };
         self.push(
             Node::Capture {
                 x: value.node,
@@ -318,7 +331,9 @@ impl Parser<'_> {
             !rising || *ty == Type::Boolean,
             "Rising-edge sampling requires a Boolean binding."
         );
-        self.used_inputs[index] = true;
+        if self.usage[index] == InputUse::Unused {
+            self.usage[index] = InputUse::TriggerOnly;
+        }
         self.push(
             Node::Input(index),
             *ty,
@@ -498,7 +513,7 @@ impl Parser<'_> {
                         }
                     })
                     .map_err(|error| located(error, range, self.source))?;
-                self.used_inputs[index] = true;
+                self.usage[index] = InputUse::Value;
                 self.push(
                     Node::Input(index),
                     *ty,

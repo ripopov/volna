@@ -291,17 +291,10 @@ impl DerivedEditor {
 
     fn use_example(&mut self, formula: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut formula = self.example_text(formula, cx);
-        if !formula.contains('@')
-            && let Some(owner) = self.owner.upgrade()
-        {
+        if let Some(owner) = self.owner.upgrade() {
             let ws = owner.read(cx);
             if let Some(editor) = &ws.app.derived_editor
-                && let Some(choice) = editor.sampling(&ws.app.doc)
-                && let Some(binding) = editor.bindings.iter().find(|input| {
-                    input.source.var() == choice.resolve(&ws.app.doc) && input.slice.is_empty()
-                })
-                && let Ok(sampled) =
-                    volna_core::computed::capture_expression(&formula, choice.mode, &binding.alias)
+                && let Ok(sampled) = editor.sampled_preset(&formula, &ws.app.doc)
             {
                 formula = sampled;
             }
@@ -443,6 +436,7 @@ impl Render for DerivedEditor {
                 failed = true;
                 "Preview failed".into()
             }
+            None if editor.waiting_for_clock() => "Loading scope clock…".into(),
             None if stopped => "Preview stopped.".into(),
             None if editor.error.is_some() => "Fix the settings to update the waveform.".into(),
             None => "Updating waveform…".into(),

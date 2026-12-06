@@ -15,6 +15,8 @@ use crate::wave::timeline::TimeBase;
 use crate::wave::viewport::Viewport;
 use volna_trace::data::transactions::{AttributeValue, Status, Track, TrackRef};
 
+use volna_trace::data::{Bit, SignalHistory, SignalRef, source::ClockSource};
+
 pub const GENERATOR_KIND: &str = "CLOCK";
 pub const LINK_ATTRIBUTE: &str = "vtr.clock";
 pub const PERIOD_ATTRIBUTE: &str = "attributes.vtr.period";
@@ -31,7 +33,7 @@ pub type ClockKey = Traced<String>;
 #[derive(Clone, Debug)]
 pub struct Clock {
     pub trace: TraceId,
-    pub track: TrackRef,
+    pub source: ClockSource,
     pub path: String,
     pub(crate) scope_id: Option<volna_trace::data::ScopeId>,
     pub name: String,
@@ -58,15 +60,18 @@ impl Clock {
     }
 
     #[must_use]
-    pub fn generator(&self) -> Traced<TrackRef> {
-        Traced::new(self.trace, self.track)
+    pub fn generator(&self) -> Option<Traced<TrackRef>> {
+        match self.source {
+            ClockSource::Generator(track) => Some(Traced::new(self.trace, track)),
+            _ => None,
+        }
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Clocks {
     clocks: Vec<Clock>,
-    links: HashMap<Traced<TrackRef>, TrackRef>,
+    links: HashMap<Traced<TrackRef>, ClockSource>,
     pub defaults: Vec<ClockKey>,
 }
 
@@ -88,30 +93,74 @@ impl Clocks {
                 )
             })
             .collect();
-        let first = self.clocks.len();
+
         self.clocks.extend(
             tracks
                 .iter()
                 .filter(|t| t.kind == GENERATOR_KIND)
                 .map(|t| Clock {
                     trace,
-                    track: t.id,
+                    source: ClockSource::Generator(t.id),
                     path: t.path.join("."),
                     scope_id: scopes.get(&t.id).copied().flatten(),
                     name: t.path.last().cloned().unwrap_or_default(),
                     state: ClockState::Loading,
                 }),
         );
-        let added = &self.clocks[first..];
-        for t in tracks {
-            if let Some(path) = t.attributes.iter().find_map(|(k, v)| match v {
-                AttributeValue::U64(id) if k == LINK_ATTRIBUTE => {
-                    u32::try_from(*id).ok().map(TrackRef)
-                }
-                _ => None,
-            }) && let Some(clock) = added.iter().find(|c| c.track == path)
+        if hierarchy.has_default_clocks() {
+            self.add_signal_clocks(trace, hierarchy);
+        }
+        for generator in hierarchy.generators() {
+            let explicit = generator
+                .attributes
+                .iter()
+                .find_map(|(k, v)| match v.resolved() {
+                    AttributeValue::U64(id) if k == LINK_ATTRIBUTE => u32::try_from(*id)
+                        .ok()
+                        .map(|id| ClockSource::Generator(TrackRef(id))),
+                    _ => None,
+                });
+            if let Some(source) = explicit.or_else(|| {
+                (!generator.root)
+                    .then(|| hierarchy.default_clock(generator.scope))
+                    .flatten()
+            }) {
+                self.links
+                    .insert(Traced::new(trace, generator.track), source);
+            }
+        }
+    }
+
+    fn add_signal_clocks(&mut self, trace: TraceId, hierarchy: &volna_trace::data::Hierarchy) {
+        let mut signals = std::collections::HashSet::new();
+        for scope in hierarchy.scopes() {
+            if let Some(clock) = scope.default_clock
+                && clock.signal().is_some()
             {
-                self.links.insert(Traced::new(trace, t.id), clock.track);
+                signals.insert(clock);
+            }
+        }
+        for (var, variable) in hierarchy.vars().enumerate() {
+            if signals.is_empty() {
+                break;
+            }
+            for (source, edge) in [
+                (ClockSource::Posedge(variable.signal), "posedge"),
+                (ClockSource::Negedge(variable.signal), "negedge"),
+            ] {
+                if signals.remove(&source) {
+                    let (path, nth) = hierarchy.var_path(var);
+                    let name = format!("{edge} {}", path.join("."));
+                    let path = nth.map_or_else(|| name.clone(), |nth| format!("{name} [{nth}]"));
+                    self.clocks.push(Clock {
+                        trace,
+                        source,
+                        scope_id: Some(variable.scope),
+                        path,
+                        name,
+                        state: ClockState::Loading,
+                    });
+                }
             }
         }
     }
@@ -142,7 +191,9 @@ impl Clocks {
     }
 
     fn of_generator(&self, generator: Traced<TrackRef>) -> Option<&Clock> {
-        self.clocks.iter().find(|c| c.generator() == generator)
+        self.clocks
+            .iter()
+            .find(|c| c.generator() == Some(generator))
     }
 
     #[must_use]
@@ -153,7 +204,34 @@ impl Clocks {
 
     #[must_use]
     pub fn linked(&self, track: Traced<TrackRef>) -> Option<&Clock> {
-        self.of_generator(track.with(*self.links.get(&track)?))
+        self.by_source(track.with(*self.links.get(&track)?))
+    }
+
+    #[must_use]
+    pub fn by_source(&self, source: Traced<ClockSource>) -> Option<&Clock> {
+        self.clocks
+            .iter()
+            .find(|c| c.trace == source.trace && c.source == source.item)
+    }
+
+    pub(crate) fn deliver_signal(
+        &mut self,
+        signal: Traced<SignalRef>,
+        history: Result<&dyn SignalHistory, &anyhow::Error>,
+    ) {
+        for clock in self.clocks.iter_mut().filter(|clock| {
+            clock.trace == signal.trace
+                && clock.source.signal() == Some(signal.item)
+                && !matches!(clock.state, ClockState::Ready(_))
+        }) {
+            clock.state = match history
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|h| signal_timeline(h, clock.source).map_err(|e| format!("{e:#}")))
+            {
+                Ok(timeline) => ClockState::Ready(Arc::new(timeline)),
+                Err(error) => ClockState::Failed(error),
+            };
+        }
     }
 
     #[must_use]
@@ -166,7 +244,11 @@ impl Clocks {
         track: Traced<TrackRef>,
         result: Result<&[Arc<LoadedGenerator>], &str>,
     ) {
-        let Some(clock) = self.clocks.iter_mut().find(|c| c.generator() == track) else {
+        let Some(clock) = self
+            .clocks
+            .iter_mut()
+            .find(|c| c.generator() == Some(track))
+        else {
             return;
         };
         clock.state = match result
@@ -183,6 +265,37 @@ impl Clocks {
             clock.state = ClockState::Loading;
         }
     }
+}
+
+fn signal_timeline(
+    history: &dyn SignalHistory,
+    source: ClockSource,
+) -> anyhow::Result<ClockTimeline> {
+    let edge = if matches!(source, ClockSource::Posedge(_)) {
+        (Bit::Zero, Bit::One)
+    } else {
+        (Bit::One, Bit::Zero)
+    };
+    let mut stretches: Vec<(u64, u64, u64)> = Vec::new();
+    let mut previous = history.bit(None);
+    for i in 0..history.len() {
+        let time = history.time(i);
+        if i + 1 < history.len() && history.time(i + 1) == time {
+            continue;
+        }
+        let bit = history.bit(Some(i));
+        if (previous, bit) == edge {
+            match stretches.last_mut() {
+                Some((_, end, period)) if *period == 0 || time - *end == *period => {
+                    *period = time - *end;
+                    *end = time;
+                }
+                _ => stretches.push((time, time, 0)),
+            }
+        }
+        previous = bit;
+    }
+    ClockTimeline::new(stretches, false)
 }
 
 pub fn timeline_of(generators: &[Arc<LoadedGenerator>]) -> anyhow::Result<ClockTimeline> {

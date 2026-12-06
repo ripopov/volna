@@ -66,7 +66,7 @@ mod clock_readout_tests {
     fn linked_clock_formats_positions_and_elapsed_cycles() {
         let clock = Clock {
             trace: TraceId::A,
-            track: TrackRef(1),
+            source: volna_trace::data::source::ClockSource::Generator(TrackRef(1)),
             path: "cpu.clock".into(),
             scope_id: None,
             name: "clock".into(),

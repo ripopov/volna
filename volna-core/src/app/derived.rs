@@ -22,14 +22,20 @@ enum Purpose {
 impl Editor {
     fn prepare(&self, doc: &crate::Document) -> Result<(Vec<Input>, Definition, Key)> {
         let inputs = self.inputs(doc)?;
-        let definition = self.definition(doc.limits(), doc.time_base(), &inputs)?;
-        let key = Key::new(doc, &inputs, &definition)?;
+        let (definition, key) = Key::from_editor(doc, &inputs, self)?;
         Ok((inputs, definition, key))
     }
 
     fn refresh_preview(&mut self, doc: &crate::Document) -> Result<()> {
         self.preview = DraftPreview::Active(None);
-        let (inputs, definition, key) = self.prepare(doc)?;
+        let (inputs, definition, key) = match self.prepare(doc) {
+            Err(error) if error.is::<crate::computed::ClockLoading>() => {
+                self.preview = DraftPreview::WaitingForClock;
+                self.error = None;
+                return Ok(());
+            }
+            result => result?,
+        };
         self.domain = key.domain();
         self.display_definition = definition;
         self.display_inputs = inputs;
@@ -171,7 +177,7 @@ impl App {
             draft.formula = format!("interval_mean({value})");
             draft.name = format!("{} measurement", signal.name);
         }
-        if purpose == Purpose::Create
+        if purpose != Purpose::Edit
             && let Some(first) = inputs.first()
             && inputs.iter().all(|input| {
                 self.doc.traces().iter().all(|trace| {
@@ -192,12 +198,17 @@ impl App {
                 ))),
             }
         }
+        if purpose != Purpose::Edit
+            && let Ok(Some((expression, _))) =
+                crate::computed::default_capture(&self.doc, &draft.formula, &inputs)
+        {
+            draft.formula = expression;
+        }
         let (definition_id, definition_revision) = definition
             .as_ref()
             .map(|definition| (definition.id, definition.revision))
             .unwrap_or_default();
-        let mut display_definition =
-            draft.definition(self.doc.limits(), self.doc.time_base(), &inputs)?;
+        let mut display_definition = draft.initial_definition(&self.doc)?;
         display_definition.id = definition_id;
         display_definition.revision = definition_revision;
         let tool = if purpose == Purpose::Measure {
@@ -281,17 +292,30 @@ impl App {
             self.sample_editor(panel, var, mode, make_default)?;
             return self.edit_derived(panel, Command::Preview);
         }
-        if command == Command::SampleOnInputChanges {
+        if matches!(
+            command,
+            Command::SampleOnInputChanges | Command::SampleOnScopeClock
+        ) {
             let editor = self
                 .derived_editor
                 .as_mut()
                 .filter(|e| e.panel == panel)
                 .context("Open the formula editor first.")?;
-            let sampling_aliases = crate::computed::sampling_only_aliases(&editor.draft.formula)?;
-            editor.draft.formula = crate::computed::input_change_expression(&editor.draft.formula)?;
+            let parsed = crate::computed::SamplingExpression::parse(&editor.draft.formula)?;
+            let trigger = if command == Command::SampleOnScopeClock {
+                "@scope_clock"
+            } else if matches!(
+                parsed.clock(&self.doc, &editor.inputs(&self.doc)?),
+                Ok(None)
+            ) {
+                ""
+            } else {
+                "@*"
+            };
+            editor.draft.formula = parsed.sample_values(trigger)?;
             editor
                 .bindings
-                .retain(|input| !sampling_aliases.contains(&input.alias));
+                .retain(|input| !parsed.trigger_only(&input.alias));
             editor.invalidate_preview();
             return self.edit_derived(panel, Command::Preview);
         }
@@ -539,6 +563,7 @@ impl App {
             | Command::Edit(_)
             | Command::Measure(_)
             | Command::Sample { .. }
+            | Command::SampleOnScopeClock
             | Command::SampleOnInputChanges => {
                 unreachable!()
             }
@@ -636,11 +661,12 @@ impl App {
             );
             return;
         }
-        let Some(editor) = self
-            .derived_editor
-            .as_mut()
-            .filter(|editor| matches!(editor.preview, DraftPreview::Active(_)))
-        else {
+        let Some(editor) = self.derived_editor.as_mut().filter(|editor| {
+            matches!(
+                editor.preview,
+                DraftPreview::Active(_) | DraftPreview::WaitingForClock
+            )
+        }) else {
             return;
         };
         if let Err(error) = editor.refresh_preview(&self.doc) {
@@ -701,6 +727,8 @@ impl App {
         let output = computation.and_then(ComputationStatus::output);
         let status = if editor.error.is_some() {
             "Invalid settings"
+        } else if editor.waiting_for_clock() {
+            "Loading scope clock…"
         } else if editor.stopped() {
             "Stopped"
         } else {

@@ -557,12 +557,25 @@ impl Document {
             .clocks
             .iter()
             .filter(|c| c.trace == trace)
-            .map(super::clock::Clock::generator)
+            .filter_map(super::clock::Clock::generator)
             .collect();
+        self.request_clock_signals(trace);
         for generator in generators {
             if let Err(error) = self.retain_track(generator) {
                 self.clocks.deliver(generator, Err(&format!("{error:#}")));
             }
+        }
+    }
+
+    fn request_clock_signals(&mut self, trace: TraceId) {
+        let signals: Vec<_> = self
+            .clocks
+            .iter()
+            .filter(|clock| clock.trace == trace)
+            .filter_map(|clock| clock.source.signal())
+            .collect();
+        for signal in signals {
+            self.request_signal(Traced::new(trace, signal));
         }
     }
 
@@ -586,6 +599,9 @@ impl Document {
         self.group_summaries.clear();
         self.stack_totals.clear();
         self.integrals.clear();
+        for trace in stale {
+            self.request_clock_signals(trace);
+        }
         self.retime(Rescale::Finer(factor));
         factor
     }
@@ -1302,6 +1318,10 @@ impl Document {
                         })
                         .collect()
                 };
+                for (id, history) in &results {
+                    self.clocks
+                        .deliver_signal(Traced::new(trace, *id), history.as_deref());
+                }
                 Some(Delivered::Signals(trace, results))
             }
             LoadResult::Sizes {

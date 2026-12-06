@@ -66,6 +66,7 @@ fn bit_source(history: &dyn SignalHistory, domain: (u64, u64)) -> Source<'_> {
 
 fn options(range: (u64, u64)) -> EvaluationOptions<'static> {
     EvaluationOptions {
+        scope_clock: None,
         saved_range: range,
         default_step: 1,
         time_base: TimeBase::si(-6),

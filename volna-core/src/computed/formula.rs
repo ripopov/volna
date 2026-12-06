@@ -192,6 +192,7 @@ impl Reduction {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Trigger {
+    ScopeClock,
     Periodic(Duration),
     Posedge(usize),
     Changes(usize),
@@ -271,12 +272,19 @@ struct TypedNode {
     kind: NodeKind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum InputUse {
+    Unused,
+    TriggerOnly,
+    Value,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Program {
     nodes: Vec<TypedNode>,
     pub output: Type,
     pub kind: ResultKind,
-    used_inputs: Vec<bool>,
+    inputs: Vec<InputUse>,
 }
 
 impl Program {
@@ -331,6 +339,25 @@ impl Program {
         parser::parse(expression, inputs, captured)
     }
 
+    pub(super) fn value_inputs(&self) -> impl Iterator<Item = usize> {
+        self.inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, usage)| (*usage == InputUse::Value).then_some(i))
+    }
+
+    pub(super) fn uses_scope_clock(&self) -> bool {
+        self.nodes.iter().any(|n| {
+            matches!(
+                n.node,
+                Node::Capture {
+                    trigger: Trigger::ScopeClock,
+                    ..
+                }
+            )
+        })
+    }
+
     pub(super) fn has_uncaptured_values(&self) -> bool {
         fn visit(nodes: &[TypedNode], index: usize) -> bool {
             match nodes[index].node {
@@ -349,7 +376,9 @@ impl Program {
 
     #[must_use]
     pub fn uses_input(&self, index: usize) -> bool {
-        self.used_inputs.get(index).copied().unwrap_or(false)
+        self.inputs
+            .get(index)
+            .is_some_and(|usage| *usage != InputUse::Unused)
     }
 
     #[must_use]
@@ -366,17 +395,17 @@ impl Program {
     }
 
     pub fn used_inputs(&self) -> impl Iterator<Item = usize> + '_ {
-        self.used_inputs
+        self.inputs
             .iter()
             .enumerate()
-            .filter_map(|(i, used)| used.then_some(i))
+            .filter_map(|(i, usage)| (*usage != InputUse::Unused).then_some(i))
     }
 }
 
 #[must_use]
 pub fn valid_alias(alias: &str) -> bool {
     alias.len() <= 64
-        && !matches!(alias, "true" | "false" | "posedge")
+        && !matches!(alias, "true" | "false" | "posedge" | "scope_clock")
         && alias
             .bytes()
             .next()

@@ -171,6 +171,18 @@ impl ClockTimeline {
         (k < s.edges()).then(|| s.edge(k))
     }
 
+    pub fn edges_in(&self, (start, end): (u64, u64)) -> impl Iterator<Item = u64> + '_ {
+        let first = self.stretches.partition_point(|s| s.end < start);
+        self.stretches[first..]
+            .iter()
+            .take_while(move |s| s.begin <= end)
+            .flat_map(move |s| {
+                let first = start.saturating_sub(s.begin).div_ceil(s.period.max(1));
+                let last = Self::index_in(s, end);
+                (first..=last).map(move |k| s.edge(k))
+            })
+    }
+
     #[must_use]
     pub fn next_edge(&self, t: u64) -> Option<u64> {
         match self.stretch_at(t) {
@@ -192,6 +204,16 @@ mod tests {
     use std::sync::Arc;
     use volna_trace::data::SignalHistory as _;
 
+    #[test]
+    fn capture_window_includes_boundary_edges_and_skips_stopped_gaps() {
+        let clock = ClockTimeline::new(vec![(2, 8, 3), (12, 12, 0), (18, 30, 4)], false).unwrap();
+        let times = |start, end| clock.edges_in((start, end)).collect::<Vec<_>>();
+        assert_eq!(times(5, 22), [5, 8, 12, 18, 22]);
+        assert_eq!(times(6, 21), [8, 12, 18]);
+        assert_eq!(times(12, 12), [12]);
+        assert!(times(9, 11).is_empty());
+        assert!(times(31, u64::MAX).is_empty());
+    }
     #[test]
     fn large_periods_counts_and_display_origins_do_not_overflow() {
         assert!(ClockTimeline::new(vec![(0, u64::MAX, 1)], false).is_err());

@@ -1685,7 +1685,9 @@ mod tests {
         let timeline = crate::clock::ClockTimeline::new(stretches.to_vec(), false).unwrap();
         Clock {
             trace: crate::trace::TraceId::A,
-            track: volna_trace::data::transactions::TrackRef(0),
+            source: volna_trace::data::source::ClockSource::Generator(
+                volna_trace::data::transactions::TrackRef(0),
+            ),
             path: format!("top.{name}"),
             scope_id: Some(0),
             name: name.into(),

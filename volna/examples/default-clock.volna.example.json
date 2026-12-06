@@ -1,0 +1,67 @@
+{
+  "format": "volna-workspace",
+  "version": 23,
+  "traces": [
+    {
+      "letter": "A",
+      "path": "feature_showcase.vtr",
+      "name": "feature_showcase.vtr",
+      "timescale": -9,
+      "time_range": [
+        0,
+        2048
+      ],
+      "design_id": null
+    }
+  ],
+  "timescale": -9,
+  "layout": {
+    "center": {
+      "tabs": [
+        1
+      ],
+      "active": 1
+    },
+    "right": null,
+    "bottom": null,
+    "windows": {}
+  },
+  "timeline_dividers": [],
+  "focused": 1,
+  "panels": [
+    {"id":1,"kind":"waves","version":24,"title":"Scope clocks","link":{"viewport":false,"cursor":false,"transaction":true},"viewport":{"start":0,"end":96},"cursor":16,"scroll_y":0.0,"columns":{"names":285.0,"scope":{"collapsed":true,"expanded_width":100.0},"values":130.0,"manual":true},"rows":[{"type":"signal","computed":null,"shape":"Bit","projection":null,"bus":null,"signal":["soc","clk"],"format":"bit"},{"type":"signal","computed":null,"shape":{"Vector":{"width":32}},"projection":null,"bus":{"collapsed":true,"initialized":false},"signal":["soc","data"],"format":"hex"},{"type":"signal","computed":{"inputs":[{"source":"recorded","alias":"data","trace":"A","path":["soc","data"],"nth":null,"shape":{"Vector":{"width":32}},"interpretation":{"kind":"unsigned","projection":null}}],"definition":{"id":1,"revision":0,"name":"Data on SoC clock","operation":{"kind":"formula","expression":"data @scope_clock","settings":{"default_step":1,"saved_range":[0,2048],"scope":{"kind":"whole_range"},"unknown":"gap"}}}},"shape":"Real","projection":null,"bus":null,"signal":["soc","data"],"format":"real","tint":"cyan"},{"type":"signal","computed":null,"shape":{"Vector":{"width":32}},"projection":null,"bus":{"collapsed":true,"initialized":false},"signal":["soc","cpu","pc"],"format":"hex"},{"type":"signal","computed":{"inputs":[{"source":"recorded","alias":"pc","trace":"A","path":["soc","cpu","pc"],"nth":null,"shape":{"Vector":{"width":32}},"interpretation":{"kind":"unsigned","projection":null}}],"definition":{"id":2,"revision":0,"name":"PC on falling edge","operation":{"kind":"formula","expression":"pc @scope_clock","settings":{"default_step":1,"saved_range":[0,2048],"scope":{"kind":"whole_range"},"unknown":"gap"}}}},"shape":"Real","projection":null,"bus":null,"signal":["soc","cpu","pc"],"format":"real","tint":"cyan"},{"type":"lane","generator":["soc","cpu","thread0","instructions"],"height":2,"first_sub_row":0,"occupancy":false},{"type":"lane","generator":["soc","cpu","thread0","speculative"],"height":2,"first_sub_row":0,"occupancy":false}],"selected":[],"clocks":{"rulers":[["A","soc.clk"],["A","negedge soc.clk"]]}}
+  ],
+  "shared": {
+    "viewport": {
+      "start": 0,
+      "end": 96
+    },
+    "cursor": 16,
+    "markers": [],
+    "reference": null
+  },
+  "sidebar": {
+    "visible": true,
+    "width": 230.0,
+    "scopes_fraction": 0.32,
+    "selected_scope": [
+      "A",
+      [
+        "soc",
+        "cpu"
+      ]
+    ],
+    "expanded": [
+      [
+        "A",
+        [
+          "soc"
+        ]
+      ]
+    ],
+    "filter": ""
+  },
+  "sampling": {
+    "choices": []
+  }
+}

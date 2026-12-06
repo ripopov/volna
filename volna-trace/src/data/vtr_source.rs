@@ -104,7 +104,7 @@ impl LocalSession {
             reader,
             _owner: owner,
         });
-        let hierarchy = build_hierarchy(Arc::clone(&reader));
+        let hierarchy = build_hierarchy(Arc::clone(&reader))?;
         let file_text = |name: &str| {
             reader.metadata().attributes.iter().find_map(|attr| {
                 let (key, value) = (attr.key, &attr.value);
@@ -249,6 +249,7 @@ fn shape_of(kind: SignalKind, var_type: vtr::VarType) -> SignalShape {
 
 struct ReaderHierarchy {
     reader: Arc<LocalReader>,
+    clocks: std::collections::HashMap<vtr::NodeId, super::source::ClockSource>,
     scopes: Vec<vtr::NodeId>,
     vars: Vec<vtr::NodeId>,
     links: super::hierarchy_columns::Links,
@@ -322,6 +323,9 @@ impl super::source::HierarchySource for ReaderHierarchy {
             )
         };
         super::source::ScopeView {
+            default_clock: (Some(id) != self.top)
+                .then(|| self.clocks.get(&self.node(id)).copied())
+                .flatten(),
             description,
             name,
             kind,
@@ -372,13 +376,14 @@ impl super::source::HierarchySource for ReaderHierarchy {
         }
     }
     fn resident_bytes(&self) -> u64 {
-        ((self.scopes.capacity() + self.vars.capacity()) * std::mem::size_of::<vtr::NodeId>())
-            as u64
+        ((self.scopes.capacity() + self.vars.capacity()) * std::mem::size_of::<vtr::NodeId>()
+            + self.clocks.capacity()
+                * std::mem::size_of::<(vtr::NodeId, super::source::ClockSource)>()) as u64
             + self.links.resident_bytes()
     }
 }
 
-fn build_hierarchy(reader: Arc<LocalReader>) -> Hierarchy {
+fn build_hierarchy(reader: Arc<LocalReader>) -> anyhow::Result<Hierarchy> {
     use super::hierarchy_columns::{Links, NONE};
     use super::source::HierarchySource as _;
     let mut scopes = Vec::new();
@@ -409,7 +414,26 @@ fn build_hierarchy(reader: Arc<LocalReader>) -> Hierarchy {
         .map(|first| scopes.partition_point(|id| *id < first));
     scopes.shrink_to_fit();
     vars.shrink_to_fit();
+    use super::source::ClockSource;
+    let mut clocks = std::collections::HashMap::new();
+    for &scope in &scopes {
+        if let Some(clock) = reader.default_clock(scope)? {
+            clocks.insert(
+                scope,
+                match clock {
+                    vtr::DefaultClock::Generator(id) => ClockSource::Generator(TrackRef(id)),
+                    vtr::DefaultClock::Signal(id, vtr::ClockEdge::Posedge) => {
+                        ClockSource::Posedge(SignalRef(id.0))
+                    }
+                    vtr::DefaultClock::Signal(id, vtr::ClockEdge::Negedge) => {
+                        ClockSource::Negedge(SignalRef(id.0))
+                    }
+                },
+            );
+        }
+    }
     let mut source = ReaderHierarchy {
+        clocks,
         reader,
         scopes,
         vars,
@@ -485,11 +509,12 @@ fn build_hierarchy(reader: Arc<LocalReader>) -> Hierarchy {
             })
         })
         .collect();
-    Hierarchy {
+    Ok(Hierarchy {
+        has_default_clocks: !source.clocks.is_empty(),
         enum_tables: Arc::new(enum_tables),
         source: Arc::new(source),
         generators: Arc::new(generators),
-    }
+    })
 }
 
 impl Session for LocalSession {

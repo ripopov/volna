@@ -93,6 +93,7 @@ impl Source<'_> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct EvaluationOptions<'a> {
+    pub scope_clock: Option<&'a crate::clock::ClockTimeline>,
     pub saved_range: (u64, u64),
     pub default_step: u64,
     pub time_base: crate::wave::timeline::TimeBase<'a>,
@@ -219,7 +220,7 @@ impl<'a> Evaluator<'a> {
         cancelled: &'a AtomicBool,
     ) -> Result<Self> {
         ensure!(
-            sources.len() == program.used_inputs.len(),
+            sources.len() == program.inputs.len(),
             "Formula input count changed."
         );
         ensure!(
@@ -269,12 +270,12 @@ impl<'a> Evaluator<'a> {
             Node::Binary(_, left, right) => self.intersect_domains(left, right)?,
             Node::Capture {
                 x,
-                trigger: Trigger::Periodic(_),
+                trigger: Trigger::Periodic(_) | Trigger::ScopeClock,
             } => self.domain(x)?,
             Node::Capture { x, trigger } => {
                 let clock = match trigger {
                     Trigger::Posedge(clock) | Trigger::Changes(clock) => clock,
-                    Trigger::Periodic(_) => unreachable!(),
+                    Trigger::Periodic(_) | Trigger::ScopeClock => unreachable!(),
                 };
                 self.intersect_domains(x, clock)?
             }
@@ -884,6 +885,26 @@ impl<'a> Evaluator<'a> {
         }))
     }
 
+    fn capture_times(
+        &mut self,
+        child: &Waveform,
+        times: impl Iterator<Item = u64>,
+    ) -> Result<Arc<Waveform>> {
+        let mut events = Buffer::new(self.budget)?;
+        let mut captures = Buffer::new(self.budget)?;
+        for time in times {
+            self.work.spend(1)?;
+            push(&mut events, time, child.value_at(time), true)?;
+            captures.push(time)?;
+        }
+        Ok(Arc::new(Waveform {
+            domain: child.domain,
+            ty: child.ty,
+            events,
+            captures,
+        }))
+    }
+
     fn capture(&mut self, child: Arc<Waveform>, trigger: Trigger) -> Result<Arc<Waveform>> {
         let warning =
             "Captures use timestamp-coalesced histories; delta-cycle edges cannot be recovered.";
@@ -893,19 +914,14 @@ impl<'a> Evaluator<'a> {
         match trigger {
             Trigger::Periodic(duration) => {
                 let step = positive(duration.ticks(self.options.time_base)?, "capture duration")?;
-                let mut events = Buffer::new(self.budget)?;
-                let mut captures = Buffer::new(self.budget)?;
-                for time in Grid::new(child.domain, step) {
-                    self.work.spend(1)?;
-                    push(&mut events, time, child.value_at(time), true)?;
-                    captures.push(time)?;
-                }
-                Ok(Arc::new(Waveform {
-                    domain: child.domain,
-                    ty: child.ty,
-                    events,
-                    captures,
-                }))
+                self.capture_times(&child, Grid::new(child.domain, step))
+            }
+            Trigger::ScopeClock => {
+                let clock = self
+                    .options
+                    .scope_clock
+                    .context("Scope clock is unavailable.")?;
+                self.capture_times(&child, clock.edges_in(child.domain))
             }
             Trigger::Posedge(clock) | Trigger::Changes(clock) => {
                 let rising = matches!(trigger, Trigger::Posedge(_));

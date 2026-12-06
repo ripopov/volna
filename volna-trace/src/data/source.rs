@@ -73,8 +73,26 @@ impl From<vtr::Direction> for Direction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ClockSource {
+    Generator(TrackRef),
+    Posedge(SignalRef),
+    Negedge(SignalRef),
+}
+
+impl ClockSource {
+    #[must_use]
+    pub fn signal(self) -> Option<SignalRef> {
+        match self {
+            Self::Generator(_) => None,
+            Self::Posedge(signal) | Self::Negedge(signal) => Some(signal),
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Scope {
+    pub default_clock: Option<ClockSource>,
     pub description: String,
     pub name: String,
     pub kind: String,
@@ -128,6 +146,7 @@ impl HierarchyBuilder {
     pub fn push_scope(&mut self, name: String, kind: String, parent: Option<ScopeId>) -> ScopeId {
         let id = self.scopes.len();
         self.scopes.push(Scope {
+            default_clock: None,
             description: String::new(),
             name,
             kind,
@@ -158,6 +177,7 @@ pub struct TraceInfo {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ScopeView<'a> {
+    pub default_clock: Option<ClockSource>,
     pub description: &'a str,
     pub name: &'a str,
     pub kind: &'a str,
@@ -252,6 +272,7 @@ pub(crate) trait HierarchySource: Send + Sync + std::fmt::Debug {
 
 #[derive(Clone, Debug)]
 pub struct Hierarchy {
+    pub(crate) has_default_clocks: bool,
     pub(crate) enum_tables: std::sync::Arc<Vec<EnumTable>>,
     pub(crate) source: std::sync::Arc<dyn HierarchySource>,
     pub(crate) generators: std::sync::Arc<Vec<Generator>>,
@@ -304,6 +325,23 @@ impl Hierarchy {
         self.source.var_name(id)
     }
     #[must_use]
+    pub fn has_default_clocks(&self) -> bool {
+        self.has_default_clocks
+    }
+    #[must_use]
+    pub fn default_clock(&self, mut scope: ScopeId) -> Option<ClockSource> {
+        if !self.has_default_clocks {
+            return None;
+        }
+        loop {
+            let node = self.get_scope(scope)?;
+            if let Some(clock) = node.default_clock {
+                return Some(clock);
+            }
+            scope = node.parent?;
+        }
+    }
+    #[must_use]
     pub fn get_scope(&self, id: ScopeId) -> Option<ScopeView<'_>> {
         (id < self.scope_count()).then(|| self.scope(id))
     }
@@ -334,6 +372,7 @@ impl Hierarchy {
             scopes: self
                 .scopes()
                 .map(|s| Scope {
+                    default_clock: s.default_clock,
                     description: s.description.into(),
                     name: s.name.into(),
                     kind: s.kind.into(),

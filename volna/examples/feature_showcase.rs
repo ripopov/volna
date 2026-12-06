@@ -934,7 +934,7 @@ fn write(path: &Path) -> vtr::Result<()> {
         "MEMORY_BUS",
     )?;
     let writes = w.transactions::<Label>(described("write", Some(bus), "DMA memory-write transactions. Includes an unfinished write at the end of the recording."), "MEMORY_BUS")?;
-    let idle = w.transactions::<Label>(
+    w.transactions::<Label>(
         described(
             "idle",
             Some(bus),
@@ -962,11 +962,10 @@ fn write(path: &Path) -> vtr::Result<()> {
         "Core clock definition with rising edges every 8 ns, starting at 4 ns.",
     ))?;
     let dma_clk = w.clock(described("dma_clk", Some(dma), "DMA clock definition. Stops during fault recovery and changes period from 12 ns to 6 ns, then 16 ns."))?;
-    w.associate_clock(instructions, core_clk)?;
+    w.set_default_clock(soc, core_clk)?;
+    w.set_default_signal_clock(cpu, clk, vtr::ClockEdge::Negedge)?;
+    w.set_default_clock(dma, dma_clk)?;
     w.associate_clock(speculative, core_clk)?;
-    for source in [reads, writes, idle] {
-        w.associate_clock(source, dma_clk)?;
-    }
     w.clock_run(core_clk, 4, 8)?;
     w.clock_run(dma_clk, 8, 12)?;
     w.clock_stop(dma_clk, 768)?;
@@ -1951,6 +1950,13 @@ fn verify(path: &Path, core_clock: u32, dma_clock: u32) -> vtr::Result<()> {
         .filter(|&i| clk.get(i).as_u64() == Some(1))
         .map(|i| clk.times()[i])
         .collect::<Vec<_>>();
+    assert_eq!(
+        r.effective_clock(r.find_generator("soc.cpu.thread0.instructions").unwrap())?,
+        Some(vtr::DefaultClock::Signal(
+            r.find_signal("soc.clk").unwrap(),
+            vtr::ClockEdge::Negedge
+        ))
+    );
     let edges = clock_edges(core_clock)?
         .into_iter()
         .filter(|t| !(960..992).contains(t))
@@ -1959,12 +1965,14 @@ fn verify(path: &Path, core_clock: u32, dma_clock: u32) -> vtr::Result<()> {
     assert_eq!(clock_edges(dma_clock)?, dma_edges());
     assert_eq!(r.cycle_at(dma_clock, 800)?, r.cycle_at(dma_clock, 768)?);
     for (path, clock) in [
-        ("soc.cpu.thread0.instructions", core_clock),
         ("soc.cpu.thread0.speculative", core_clock),
         ("soc.dma.memory_bus.read", dma_clock),
         ("soc.dma.memory_bus.write", dma_clock),
     ] {
-        assert_eq!(r.clock_for(r.find_generator(path).unwrap())?, Some(clock));
+        assert_eq!(
+            r.effective_clock(r.find_generator(path).unwrap())?,
+            Some(vtr::DefaultClock::Generator(clock))
+        );
     }
     let instructions = r.find_generator("soc.cpu.thread0.instructions").unwrap();
     let speculative = r.find_generator("soc.cpu.thread0.speculative").unwrap();

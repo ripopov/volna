@@ -8,7 +8,7 @@ use super::value::SignalShape;
 use std::collections::HashMap;
 
 pub(crate) const NONE: u32 = u32::MAX;
-pub(crate) const SCOPE_WORDS: usize = 5;
+pub(crate) const SCOPE_WORDS: usize = 7;
 pub(crate) const VAR_WORDS: usize = 9;
 
 #[derive(Debug, Default)]
@@ -121,6 +121,19 @@ pub(crate) struct Columns {
     pub names: Names,
     pub links: Links,
 }
+pub(crate) fn clock_source(
+    kind: u32,
+    id: u32,
+) -> anyhow::Result<Option<super::source::ClockSource>> {
+    use super::{source::ClockSource, transactions::TrackRef};
+    Ok(match kind {
+        0 => None,
+        1 => Some(ClockSource::Generator(TrackRef(id))),
+        2 => Some(ClockSource::Posedge(SignalRef(id))),
+        3 => Some(ClockSource::Negedge(SignalRef(id))),
+        _ => anyhow::bail!("invalid default clock kind"),
+    })
+}
 pub(crate) fn shape_words(shape: SignalShape) -> (u32, u32) {
     match shape {
         SignalShape::Event => (0, 0),
@@ -163,6 +176,7 @@ impl HierarchySource for Columns {
     fn scope(&self, id: usize) -> ScopeView<'_> {
         let c = &self.scopes;
         ScopeView {
+            default_clock: clock_source(c[5][id], c[6][id]).expect("validated clock"),
             description: self.names.get(c[4][id]),
             name: self.names.get(c[0][id]),
             kind: self.names.get(c[1][id]),
@@ -217,6 +231,7 @@ impl std::hash::Hasher for IdentityHash {
 }
 #[derive(Debug, Default)]
 pub(crate) struct ColumnBuilder {
+    has_default_clocks: bool,
     pub columns: Columns,
     names: HashMap<u64, u32, std::hash::BuildHasherDefault<IdentityHash>>,
     pub generators: Vec<Generator>,
@@ -252,7 +267,16 @@ impl ColumnBuilder {
         component: &str,
         parent: Option<usize>,
         description: &str,
+        default_clock: Option<super::source::ClockSource>,
     ) -> usize {
+        use super::source::ClockSource;
+        self.has_default_clocks |= default_clock.is_some();
+        let (clock, target) = match default_clock {
+            None => (0, 0),
+            Some(ClockSource::Generator(track)) => (1, track.0),
+            Some(ClockSource::Posedge(signal)) => (2, signal.0),
+            Some(ClockSource::Negedge(signal)) => (3, signal.0),
+        };
         let id = self.columns.scope_count();
         let row = [
             self.intern(name),
@@ -260,6 +284,8 @@ impl ColumnBuilder {
             self.intern(component),
             parent.map_or(NONE, |p| p as u32),
             self.intern(description),
+            clock,
+            target,
         ];
         for (column, value) in self.columns.scopes.iter_mut().zip(row) {
             column.push(value);
@@ -297,6 +323,7 @@ impl ColumnBuilder {
         self.columns.names.bytes.shrink_to_fit();
         self.columns.names.offsets.shrink_to_fit();
         Hierarchy {
+            has_default_clocks: self.has_default_clocks,
             enum_tables: Default::default(),
             source: std::sync::Arc::new(self.columns),
             generators: std::sync::Arc::new(self.generators),
@@ -314,6 +341,7 @@ impl HierarchyBuilder {
                 &scope.component,
                 scope.parent,
                 &scope.description,
+                scope.default_clock,
             );
         }
         for v in self.vars {

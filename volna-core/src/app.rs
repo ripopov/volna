@@ -807,6 +807,12 @@ impl App {
             .filter_map(|panel| panel.kind.waves())
             .flat_map(|waves| waves.items().iter().map(|e| &e.row))
             .filter_map(WaveRow::signal_ref)
+            .chain(
+                self.doc
+                    .clocks
+                    .iter()
+                    .filter_map(|c| Some(Traced::new(c.trace, c.source.signal()?))),
+            )
             .chain(self.derived_sources())
             .chain(
                 self.panels
@@ -949,6 +955,7 @@ impl App {
                 self.changed();
             }
             Some(Delivered::Signals(trace, results)) => {
+                self.initialize_pipelines();
                 for (signal, result) in results {
                     let signal = Traced::new(trace, signal);
                     let result = result.map_err(|e| e.to_string());

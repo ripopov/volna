@@ -153,6 +153,32 @@ impl SamplingChoices {
 }
 
 impl Document {
+    pub(crate) fn input_clock<'a>(
+        &self,
+        inputs: impl IntoIterator<Item = &'a crate::computed::Input>,
+    ) -> Result<Option<Traced<volna_trace::data::source::ClockSource>>> {
+        let mut resolved = None;
+        for input in inputs {
+            let clock = match &input.source {
+                crate::wave::model::RowSource::Computed { inputs, definition } => {
+                    let crate::computed::Operation::Formula { expression, .. } =
+                        &definition.operation;
+                    crate::computed::SamplingExpression::parse(expression)?.clock(self, inputs)?
+                }
+                source => source.var().and_then(|var| {
+                    let h = self.hierarchy(var.trace)?;
+                    Some(var.with(h.default_clock(h.get_var(var.item)?.scope)?))
+                }),
+            };
+            ensure!(
+                resolved.is_none_or(|prior| prior == clock),
+                "Formula inputs have different scope clocks. Choose an explicit sampling trigger."
+            );
+            resolved = Some(clock);
+        }
+        Ok(resolved.flatten())
+    }
+
     #[must_use]
     pub fn sampling_menu(&self, var: Traced<VarId>) -> Vec<MenuItem> {
         let choices = SamplingMode::ALL.into_iter().filter_map(|mode| {

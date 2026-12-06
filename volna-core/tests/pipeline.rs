@@ -491,7 +491,9 @@ fn initial_pipeline_zoom_waits_for_its_declared_clock() {
         .unwrap()
         .clock(&app.doc)
         .unwrap()
-        .track;
+        .generator()
+        .unwrap()
+        .item;
     let mut clock_request = None;
     for request in app.take_requests() {
         if matches!(&request, LoadRequest::Trace(TraceRequest::Track { track, .. }) if *track == clock)
@@ -7015,4 +7017,39 @@ fn pipeline_label_context_menu_opens_transaction_in_waveform_and_table() {
         app.doc.selection().map(|s| (s.track, s.id)),
         Some((track, target_id))
     );
+}
+
+#[test]
+fn pipeline_initializes_when_its_inherited_signal_clock_arrives_after_the_track() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../volna/examples/feature_showcase.vtr");
+    let session = OpenSpec::Path(path).open().unwrap();
+    let track = session
+        .tracks()
+        .iter()
+        .find(|t| t.path.join(".") == "soc.cpu.thread0.instructions")
+        .unwrap()
+        .id;
+    let mut app = App::new();
+    app.set_session(session);
+    app.handle(Command::OpenPipeline { track: a(track) });
+    let panel = app.panels.focused_id();
+    frame(&mut app, panel, &Theme::one_dark());
+    let before = app.doc.shared.viewport.value;
+    let (signals, others): (Vec<_>, _) = app
+        .take_requests()
+        .into_iter()
+        .partition(|r| matches!(r, LoadRequest::Trace(TraceRequest::Signals { .. })));
+    for request in others {
+        app.deliver(request.perform());
+    }
+    assert_eq!(app.doc.shared.viewport.value, before);
+    assert!(!signals.is_empty());
+    for request in signals {
+        app.deliver(request.perform());
+    }
+    let pipeline = app.panels.pipeline(panel).unwrap();
+    let width = f64::from(pipeline.last_layout().cells.width());
+    let pixels_per_cycle = pipeline.nav.viewport(&app.doc).px_per_unit(width) * 8.0;
+    assert!((pixels_per_cycle - 18.0).abs() < 1e-6);
 }

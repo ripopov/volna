@@ -1003,7 +1003,7 @@ fn sampling_picker_and_presets_keep_the_selected_capture(cx: &mut TestAppContext
     ws.read_with(&vcx, |ws, _| {
         let expression = &ws.app.derived_editor.as_ref().unwrap().draft.formula;
         assert!(expression.starts_with("interval_mean("), "{expression}");
-        assert!(!expression.contains('@'), "{expression}");
+        assert!(expression.contains("@*"), "{expression}");
     });
     vcx.simulate_keystrokes(if cfg!(target_os = "macos") {
         "cmd-down"
@@ -1016,7 +1016,7 @@ fn sampling_picker_and_presets_keep_the_selected_capture(cx: &mut TestAppContext
     ws.read_with(&vcx, |ws, _| {
         let expression = &ws.app.derived_editor.as_ref().unwrap().draft.formula;
         assert!(expression.ends_with(" + 1"), "{expression}");
-        assert!(!expression.contains('@'), "{expression}");
+        assert!(expression.contains("@*"), "{expression}");
     });
 }
 
@@ -1387,6 +1387,8 @@ fn duty_cycle_previews_and_applies_percent_high_between_markers(cx: &mut TestApp
     });
     click_control(&mut vcx, "measure-signal");
     click_control(&mut vcx, "scope-marker-1");
+    click_control(&mut vcx, "formula-sampling");
+    click_control(&mut vcx, "sampling-input-changes");
     for (button, expected) in [
         ("preset-duty_cycle", 40.0),
         ("preset-interval_mean", 0.4),
