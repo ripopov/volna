@@ -25,7 +25,7 @@ fst-reader = "0.17"
 flate2 = "1"
 tempfile.workspace = true
 serde_json = "1"
-volna-trace = { version = "0.1.0", path = ".", features = ["testing"] }
+volna-trace = { version = "0.2.0", path = ".", features = ["testing"] }
 
 [lints]
 workspace = true
