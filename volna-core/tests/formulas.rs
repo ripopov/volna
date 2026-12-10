@@ -2590,6 +2590,77 @@ fn showcase_scope_clocks_drive_cycles_formulas_and_measurements() {
 }
 
 #[test]
+fn wide_scope_clock_samples_repeated_interval_values() {
+    use volna_trace::data::source::Lookup;
+    use vtr::{Direction, Recorder, SignalKind, SourceOptions, VarType};
+
+    let file = tempfile::Builder::new().suffix(".vtr").tempfile().unwrap();
+    let mut writer = vtr::Writer::create(file.path()).unwrap();
+    let stats = writer.scope("Stats", None).unwrap();
+    let gpu = writer.scope("gpu0", Some(stats)).unwrap();
+    let window = writer.scope("SamplingWindow", Some(gpu)).unwrap();
+    let summary = writer.scope("Summary", Some(gpu)).unwrap();
+    let trigger = writer
+        .signal(
+            SourceOptions::new("sample_index", Some(window)),
+            SignalKind::Bits {
+                width: 64,
+                states: 2,
+            },
+            VarType::Wire,
+            Direction::Implicit,
+        )
+        .unwrap();
+    let counter = writer
+        .signal(
+            SourceOptions::new("interval_count", Some(summary)),
+            SignalKind::Real,
+            VarType::Real,
+            Direction::Implicit,
+        )
+        .unwrap();
+    writer
+        .set_default_signal_clock(gpu, trigger, vtr::ClockEdge::Change)
+        .unwrap();
+    let high = 1 << 54;
+    for (time, value) in [
+        (3, high),
+        (7, high + 1),
+        (7, high),
+        (9, high),
+        (11, high + 2),
+        (15, 2),
+    ] {
+        writer.advance_time(time).unwrap();
+        writer.emit_u64(trigger, value).unwrap();
+        writer
+            .emit_real(counter, if time < 15 { 5.0 } else { 8.0 })
+            .unwrap();
+    }
+    writer.close().unwrap();
+
+    let session = OpenSpec::Path(file.path().into()).open().unwrap();
+    let Lookup::Found(counter) = session
+        .hierarchy()
+        .find_var(&["Stats", "gpu0", "Summary", "interval_count"], None)
+    else {
+        panic!("missing interval counter")
+    };
+    let mut app = App::new();
+    app.set_session(session);
+    app.handle(Command::AddVars(a_all([counter])));
+    pump(&mut app);
+    command(&mut app, Derive::Create(Some(0)));
+    pump(&mut app);
+    let history = preview(&app);
+    assert_eq!(history.capture_times().unwrap(), [3, 11, 15]);
+    assert_eq!(
+        [3, 11, 15].map(|time| number(history, time)),
+        [Some(5.0), Some(5.0), Some(8.0)]
+    );
+}
+
+#[test]
 fn cpp_relationships_display_inherited_cycles_and_sample_on_decoder_edges() {
     use volna_core::{clock::position_at, testing::a};
     use volna_trace::data::source::Lookup;

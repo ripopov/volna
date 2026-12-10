@@ -78,6 +78,7 @@ pub enum ClockSource {
     Generator(TrackRef),
     Posedge(SignalRef),
     Negedge(SignalRef),
+    Change(SignalRef),
 }
 
 impl ClockSource {
@@ -85,7 +86,7 @@ impl ClockSource {
     pub fn signal(self) -> Option<SignalRef> {
         match self {
             Self::Generator(_) => None,
-            Self::Posedge(signal) | Self::Negedge(signal) => Some(signal),
+            Self::Posedge(signal) | Self::Negedge(signal) | Self::Change(signal) => Some(signal),
         }
     }
 }

@@ -428,6 +428,9 @@ fn build_hierarchy(reader: Arc<LocalReader>) -> anyhow::Result<Hierarchy> {
                     vtr::DefaultClock::Signal(id, vtr::ClockEdge::Negedge) => {
                         ClockSource::Negedge(SignalRef(id.0))
                     }
+                    vtr::DefaultClock::Signal(id, vtr::ClockEdge::Change) => {
+                        ClockSource::Change(SignalRef(id.0))
+                    }
                 },
             );
         }

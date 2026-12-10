@@ -131,6 +131,7 @@ pub(crate) fn clock_source(
         1 => Some(ClockSource::Generator(TrackRef(id))),
         2 => Some(ClockSource::Posedge(SignalRef(id))),
         3 => Some(ClockSource::Negedge(SignalRef(id))),
+        4 => Some(ClockSource::Change(SignalRef(id))),
         _ => anyhow::bail!("invalid default clock kind"),
     })
 }
@@ -276,6 +277,7 @@ impl ColumnBuilder {
             Some(ClockSource::Generator(track)) => (1, track.0),
             Some(ClockSource::Posedge(signal)) => (2, signal.0),
             Some(ClockSource::Negedge(signal)) => (3, signal.0),
+            Some(ClockSource::Change(signal)) => (4, signal.0),
         };
         let id = self.columns.scope_count();
         let row = [

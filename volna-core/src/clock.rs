@@ -14,6 +14,7 @@ use crate::trace::{TraceId, Traced};
 use crate::wave::timeline::TimeBase;
 use crate::wave::viewport::Viewport;
 use volna_trace::data::transactions::{AttributeValue, Status, Track, TrackRef};
+use volna_trace::data::value_view::ValueView;
 
 use volna_trace::data::{Bit, SignalHistory, SignalRef, source::ClockSource};
 
@@ -147,6 +148,7 @@ impl Clocks {
             for (source, edge) in [
                 (ClockSource::Posedge(variable.signal), "posedge"),
                 (ClockSource::Negedge(variable.signal), "negedge"),
+                (ClockSource::Change(variable.signal), "change"),
             ] {
                 if signals.remove(&source) {
                     let (path, nth) = hierarchy.var_path(var);
@@ -271,20 +273,29 @@ fn signal_timeline(
     history: &dyn SignalHistory,
     source: ClockSource,
 ) -> anyhow::Result<ClockTimeline> {
-    let edge = if matches!(source, ClockSource::Posedge(_)) {
-        (Bit::Zero, Bit::One)
-    } else {
-        (Bit::One, Bit::Zero)
+    let is_tick = |before, after| match source {
+        ClockSource::Posedge(_) => {
+            (history.bit(before), history.bit(after)) == (Bit::Zero, Bit::One)
+        }
+        ClockSource::Negedge(_) => {
+            (history.bit(before), history.bit(after)) == (Bit::One, Bit::Zero)
+        }
+        ClockSource::Change(_) => match (history.value_view(before), history.value_view(after)) {
+            (ValueView::Logic(a), ValueView::Logic(b)) => {
+                (0..a.width).any(|i| a.bit(i) != b.bit(i))
+            }
+            _ => false,
+        },
+        ClockSource::Generator(_) => unreachable!("a generator clock uses record history"),
     };
     let mut stretches: Vec<(u64, u64, u64)> = Vec::new();
-    let mut previous = history.bit(None);
+    let mut previous = None;
     for i in 0..history.len() {
         let time = history.time(i);
         if i + 1 < history.len() && history.time(i + 1) == time {
             continue;
         }
-        let bit = history.bit(Some(i));
-        if (previous, bit) == edge {
+        if is_tick(previous, Some(i)) {
             match stretches.last_mut() {
                 Some((_, end, period)) if *period == 0 || time - *end == *period => {
                     *period = time - *end;
@@ -293,7 +304,7 @@ fn signal_timeline(
                 _ => stretches.push((time, time, 0)),
             }
         }
-        previous = bit;
+        previous = Some(i);
     }
     ClockTimeline::new(stretches, false)
 }
