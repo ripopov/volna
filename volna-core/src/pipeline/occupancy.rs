@@ -520,7 +520,10 @@ impl RowIndex {
         };
         let mut activity = Activity::default();
         self.count_activity(1, 0..self.leaves * self.block, &query, &mut activity);
-        let mut best = (u8::MAX, f64::INFINITY, f64::INFINITY, usize::MAX);
+        if activity.above == 0 && activity.visible == 0 && activity.below == 0 {
+            return activity;
+        }
+        let mut best = NO_TARGET;
         self.nearest(1, 0..self.leaves * self.block, &query, &mut best);
         activity.target = (best.3 != usize::MAX).then_some(best.3);
         activity
@@ -659,13 +662,12 @@ impl RowIndex {
         }
     }
 
-    fn nearest<T: TransactionTable + ?Sized, M: Fn(usize) -> usize>(
+    fn target_bound<T: TransactionTable + ?Sized, M: Fn(usize) -> usize>(
         &self,
         i: usize,
-        rows: Range<usize>,
+        rows: &Range<usize>,
         query: &ActivityQuery<'_, T, M>,
-        best: &mut (u8, f64, f64, usize),
-    ) {
+    ) -> TargetScore {
         let records = query.records;
         let view = query.view;
         let anchor = query.anchor;
@@ -675,7 +677,7 @@ impl RowIndex {
         let tree_lo = node.min_begin.min(node.begin) as f64;
         let tree_hi = node.max_end.max(node.end) as f64;
         if rows.start >= end || tree_lo > view.end || tree_hi < view.start {
-            return;
+            return NO_TARGET;
         }
         let first = (query.row_map)(rows.start);
         let last_row = (query.row_map)(end - 1);
@@ -697,13 +699,20 @@ impl RowIndex {
         let row_distance = (first as f64 + 0.5 - center)
             .max(center - (last_row as f64 + 0.5))
             .max(0.0);
-        if (0u8, distance, row_distance, first) >= *best {
-            return;
-        }
+        (0, distance, row_distance, first)
+    }
+
+    fn nearest<T: TransactionTable + ?Sized, M: Fn(usize) -> usize>(
+        &self,
+        i: usize,
+        rows: Range<usize>,
+        query: &ActivityQuery<'_, T, M>,
+        best: &mut TargetScore,
+    ) {
         if i >= self.leaves {
-            for idx in rows.start..end {
-                let tx = &*records.geometry(idx);
-                if !tx_overlaps_view(tx, view) {
+            for idx in rows.start..rows.end.min(query.records.len()) {
+                let tx = &*query.records.geometry(idx);
+                if !tx_overlaps_view(tx, query.view) {
                     continue;
                 }
                 let row = (query.row_map)(idx);
@@ -712,8 +721,8 @@ impl RowIndex {
                     tx,
                     query.sort_meta.map(|meta| meta[row]),
                     query.stage_filter,
-                    anchor,
-                    center,
+                    query.anchor,
+                    query.center,
                 );
                 if score < *best {
                     *best = score;
@@ -721,28 +730,20 @@ impl RowIndex {
             }
         } else {
             let mid = usize::midpoint(rows.start, rows.end);
-            let left_first = if query.stage_filter.is_none()
-                && let Some(meta) = query.sort_meta
-            {
-                if mid < end {
-                    anchor < meta[(query.row_map)(mid)].sort_key as f64
-                } else {
-                    true
+            // Visit the most promising time range first. Row proximity alone can
+            // walk millions of improving candidates on the way to a distant cursor.
+            let child = |index, range| (self.target_bound(index, &range, query), index, range);
+            let mut children = [
+                child(i * 2, rows.start..mid),
+                child(i * 2 + 1, mid..rows.end),
+            ];
+            if children[1].0 < children[0].0 {
+                children.swap(0, 1);
+            }
+            for (bound, child, rows) in children {
+                if bound >= *best {
+                    break;
                 }
-            } else {
-                let split = if mid < end {
-                    (query.row_map)(mid) as f64
-                } else {
-                    (last_row + 1) as f64
-                };
-                center < split
-            };
-            let children = if left_first {
-                [(i * 2, rows.start..mid), (i * 2 + 1, mid..rows.end)]
-            } else {
-                [(i * 2 + 1, mid..rows.end), (i * 2, rows.start..mid)]
-            };
-            for (child, rows) in children {
                 self.nearest(child, rows, query, best);
             }
         }
@@ -769,6 +770,9 @@ impl RowIndex {
         }
     }
 }
+
+type TargetScore = (u8, f64, f64, usize);
+const NO_TARGET: TargetScore = (u8::MAX, f64::INFINITY, f64::INFINITY, usize::MAX);
 
 struct ActivityQuery<'a, T: TransactionTable + ?Sized, M: Fn(usize) -> usize> {
     records: &'a T,
@@ -1141,24 +1145,42 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
-    #[test]
-    fn all_hidden_activity_query_retains_logarithmic_nearest_pruning() {
-        use super::super::stages::{StageAnchorFilter, StageVisibility};
-        use std::cell::Cell;
+    struct CountingTable<'a> {
+        records: &'a [Transaction],
+        reads: std::cell::Cell<usize>,
+    }
 
-        struct CountingTable<'a> {
-            records: &'a [Transaction],
-            reads: Cell<usize>,
+    impl TransactionTable for CountingTable<'_> {
+        fn len(&self) -> usize {
+            self.records.len()
         }
-        impl TransactionTable for CountingTable<'_> {
-            fn len(&self) -> usize {
-                self.records.len()
-            }
-            fn get(&self, index: usize) -> &Transaction {
-                self.reads.set(self.reads.get() + 1);
-                &self.records[index]
-            }
+        fn get(&self, index: usize) -> &Transaction {
+            self.reads.set(self.reads.get() + 1);
+            &self.records[index]
         }
+    }
+
+    #[test]
+    fn panning_past_activity_skips_records_even_with_a_minimal_index() {
+        let records: Vec<_> = (0..1000).map(|row| tx(row, row, row + 1, &[])).collect();
+        let budget = MemoryBudget::new(2 * size_of::<Node>() as u64);
+        let index = build(&records, Some(&budget)).unwrap();
+        let table = CountingTable {
+            records: &records,
+            reads: Default::default(),
+        };
+        let view = Viewport {
+            start: 2000.0,
+            end: 3000.0,
+        };
+        let activity = index.activity(&table, 0, view, 0.0..1000.0, 2500.0, 500.0);
+        assert_eq!(activity.target, None);
+        assert_eq!(table.reads.get(), 0);
+    }
+
+    #[test]
+    fn zoomed_out_cursor_jumps_find_activity_without_scanning_intervening_rows() {
+        use super::super::stages::{StageAnchorFilter, StageVisibility};
 
         let records: Vec<_> = (0..10_000u64)
             .map(|row| {
@@ -1180,28 +1202,34 @@ mod tests {
 
         let table = CountingTable {
             records: &records,
-            reads: Cell::new(0),
+            reads: Default::default(),
         };
         let view = Viewport {
             start: 0.0,
             end: 100_000.0,
         };
-        let act = index.activity_mapped(
-            &table,
-            |i| i,
-            None,
-            filter,
-            view,
-            4990.0..5010.0,
-            50_000.0,
-            5000.0,
-        );
-        assert_eq!(act.target, Some(5000));
-        assert!(
-            table.reads.get() < 512,
-            "all-hidden activity query must prune subtrees instead of scanning all 10,000 rows (reads={})",
-            table.reads.get()
-        );
+        for stage_filter in [None, filter] {
+            for target in [5000, 9800, 100] {
+                table.reads.set(0);
+                let act = index.activity_mapped(
+                    &table,
+                    |i| i,
+                    None,
+                    stage_filter,
+                    view,
+                    0.0..10_000.0,
+                    (target * 10) as f64,
+                    5000.0,
+                );
+                assert_eq!(act.target, Some(target));
+                assert_eq!(act.visible, 10_000);
+                assert!(
+                    table.reads.get() < 512,
+                    "cursor jump to row {target} read {} of 10,000 rows",
+                    table.reads.get()
+                );
+            }
+        }
     }
 
     #[test]
