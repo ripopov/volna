@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use volna_trace::data::source::Lookup;
 
-pub(crate) const VERSION: u32 = 9;
+pub(crate) const VERSION: u32 = 10;
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -88,6 +88,7 @@ struct TablePanel {
     widths: Vec<Option<f32>>,
     formats: super::format::TableFormats,
     link: Link,
+    search: String,
     filters_visible: bool,
     filters: Vec<Option<super::filter::ColumnFilter>>,
 }
@@ -126,6 +127,7 @@ pub(crate) fn save(
         widths: table.widths.get().clone(),
         formats: table.formats.get().clone(),
         link: table.nav.link,
+        search: table.search().to_owned(),
         filters_visible: table.filters_visible,
         filters: table.filters.clone(),
     })?)
@@ -215,8 +217,10 @@ pub(crate) fn restore(raw: &RawValue, ctx: &mut RestoreContext<'_>) -> Result<Pa
         ),
         _ => anyhow::bail!("table columns do not match source"),
     }
+    table.keep_columns();
+    table.columns.restore(saved.columns);
     ensure!(
-        saved.formats.columns.len() == saved.columns.len(),
+        saved.formats.columns.len() == table.columns.len(),
         "invalid table format columns"
     );
     ensure!(
@@ -230,12 +234,14 @@ pub(crate) fn restore(raw: &RawValue, ctx: &mut RestoreContext<'_>) -> Result<Pa
             .formats
             .columns
             .iter()
-            .flatten()
-            .all(|id| ctx.doc.translators.get(id).is_some()),
+            .enumerate()
+            .all(|(index, id)| id
+                .as_deref()
+                .is_none_or(|id| table.valid_column_format(index, id))),
         "unknown table column translator"
     );
     ensure!(
-        saved.filters.len() == saved.columns.len(),
+        saved.filters.len() == table.columns.len(),
         "invalid table filter columns"
     );
     ensure!(
@@ -249,7 +255,11 @@ pub(crate) fn restore(raw: &RawValue, ctx: &mut RestoreContext<'_>) -> Result<Pa
     table.filters = saved.filters;
     table.filters_visible = saved.filters_visible;
     table.formats.restore(saved.formats);
-    table.columns.restore(saved.columns);
+    ensure!(
+        saved.search.len() <= super::filter::MAX_QUERY_BYTES,
+        "invalid table search"
+    );
+    table.set_search(saved.search);
     Ok(Panel {
         id: saved.id,
         title: crate::history::Journaled::new(saved.title),

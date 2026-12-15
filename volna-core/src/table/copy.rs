@@ -70,13 +70,10 @@ impl CopyRequest {
                     .expect("transaction column")
                     .value(transaction);
                 // Attribute previews reserve space for an ellipsis; export checks the full row budget.
-                Ok(self.formats.format_cell(
-                    &self.translators,
-                    value,
-                    column.source_index,
-                    COPY_BYTES,
-                    None,
-                ))
+                Ok(self
+                    .formats
+                    .column(&self.translators, column.source_index)
+                    .cell(value, COPY_BYTES, None))
             }
             Rows::Signals {
                 histories, axis, ..

@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+mod readout;
 mod timeline;
+pub(crate) use readout::CycleReadout;
 pub use timeline::{ClockTimeline, CycleAt};
 
 use crate::data::loaded_tracks::LoadedGenerator;
@@ -511,13 +513,7 @@ impl volna_trace::data::SignalHistory for ClockHistory {
 #[must_use]
 pub fn format_position(view: &ClockView, timeline: &ClockTimeline, at: &CycleAt) -> String {
     let cycle = view.display_cycle(timeline, at.cycle);
-    if at.stopped {
-        format!("{cycle} (stopped)")
-    } else if at.fraction > 0.0 {
-        format!("{cycle} + {:.2}", at.fraction)
-    } else {
-        cycle.to_string()
-    }
+    CycleReadout::Position(cycle, *at).to_string()
 }
 
 #[must_use]

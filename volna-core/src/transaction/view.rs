@@ -40,18 +40,8 @@ fn clock_time(clock: Option<&Clock>, time: u64) -> Option<String> {
 }
 
 fn clock_duration(clock: Option<&Clock>, begin: u64, end: u64) -> Option<String> {
-    let timeline = clock?.timeline()?;
-    let first = timeline.cycle_at(begin)?;
-    let last = timeline.cycle_at(end)?;
-    if first.stopped || last.stopped {
-        return None;
-    }
-    let cycles = (last.cycle as f64 + last.fraction) - (first.cycle as f64 + first.fraction);
-    if cycles.fract().abs() < 1e-9 {
-        Some(format!("{cycles:.0} clk"))
-    } else {
-        Some(format!("{cycles:.2} clk"))
-    }
+    let cycles = crate::clock::CycleReadout::elapsed(clock?.timeline()?, begin, end)?;
+    Some(format!("{cycles} clk"))
 }
 
 #[cfg(test)]

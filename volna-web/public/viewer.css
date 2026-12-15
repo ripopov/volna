@@ -8,6 +8,21 @@
   #viewer-error { border-color: var(--danger); }
   #startup-progress, #import-progress { margin-top: .75rem; }
   #viewer-actions { align-self: end; display: flex; justify-content: end; flex-wrap: wrap; gap: .5rem; }
+  #viewer-actions button { gap: .25em; }
   #viewer-actions:not(:has(button:not([hidden]))) { display: none; }
   #cancel-import[hidden] { display: none; }
   #viewer-status[hidden], #viewer-error[hidden] { display: none; }
+
+  #viewer-notices:has(#viewer-status[hidden]):has(#viewer-error[hidden]) {
+    inset: auto 0 var(--border-width);
+    #viewer-actions { gap: var(--space-1); padding-inline: var(--space-1); }
+    #viewer-actions button {
+      height: var(--space-5);
+      padding-inline: calc(var(--space-3) / 2);
+      font-size: var(--text-2xs);
+    }
+    @media (max-width: 440px) {
+      #viewer-actions button { text-transform: capitalize; }
+      .action-detail { display: none; }
+    }
+  }

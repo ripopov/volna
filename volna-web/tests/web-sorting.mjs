@@ -57,6 +57,11 @@ try {
   workspace.panels = [workspace.panels.find(p => p.kind === 'table')];
   workspace.panels[0].id = 4;
   workspace.panels[0].source.path = ['sort', 'rows'];
+  workspace.panels[0].columns.Transactions = {
+    entries: [['label', true], ['begin', true], ['duration', true], ['end', false],
+      ['id', false], ['status', true], ['attributes', true]],
+    order: [0, 1, 2, 3, 4, 5, 6],
+  };
   workspace.panels[0].widths = [210, 120, 105, 120, 100, 90, 360];
   workspace.layout = { center: { tabs: [4], active: 4 }, right: null, windows: {} };
   workspace.focused = 4;
@@ -137,7 +142,8 @@ try {
   await page.waitForFunction(() => window.volnaCurrentState?.includes('selected_rows=2'));
   await page.keyboard.press('Control+c');
   await page.waitForFunction(() => !!window.copiedTableText);
-  assert.equal(await page.evaluate(() => window.copiedTableText),
+  const keyboardCopy = await page.evaluate(() => window.copiedTableText);
+  assert.equal(keyboardCopy,
     'Label\tBegin\tDuration\tStatus\tAttributes · preview\n' +
     '00000000000001000000\t0\t1\tok\trecord.kind=transaction\n00000000000000999998\t2\t1\tok\trecord.kind=transaction');
   await page.screenshot({ path: `${results}/multi-selection-dark.png` });
@@ -145,10 +151,47 @@ try {
   await settings({ 'appearance.theme': 'volna-light' });
   await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
   await page.screenshot({ path: `${results}/multi-selection-light-360.png` });
+  await page.evaluate(() => { window.copiedTableText = ''; });
+  await page.mouse.click(281, 761); // Copy in the narrow table footer above the recording controls.
+  await page.waitForFunction(() => !!window.copiedTableText);
+  assert.equal(await page.evaluate(() => window.copiedTableText), keyboardCopy);
   await page.setViewportSize({ width: 1440, height: 1000 });
   await settings({ 'appearance.theme': 'volna-dark' });
   await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
   await page.mouse.click(350, 148);
+  await page.keyboard.press('/');
+  await page.keyboard.type('00000000000001000000');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => window.volnaCurrentState?.includes('status=1 of 1000000 rows'));
+  assert.doesNotMatch(await state(), /panel=\d+ transaction/);
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(100);
+  await page.screenshot({ path: `${results}/inspect-dark.png` });
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(100);
+  assert.match(await state(), /selected_rows=1/, 'Escape closes Inspect without clearing the selected row');
+  await page.mouse.click(408, 90); // Clear search.
+  await settled();
+  await page.mouse.click(1370, 90); // Columns.
+  await page.waitForTimeout(100);
+  await page.keyboard.type('record.kind');
+  await page.waitForTimeout(100);
+  await page.screenshot({ path: `${results}/columns-dark.png` });
+  await page.mouse.click(1423, 224); // Filter the hidden record.kind field.
+  await page.waitForTimeout(100);
+  await page.keyboard.type('absent');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => window.volnaCurrentState?.includes('status=0 of 1000000 rows'));
+  await page.screenshot({ path: `${results}/hidden-filter-dark.png` });
+  await page.mouse.click(556, 91);
+  await settled();
+  await page.mouse.click(350, 148);
+  await page.evaluate(() => { window.copiedTableText = ''; });
+  await page.keyboard.press('Control+c');
+  await page.waitForFunction(() => !!window.copiedTableText);
+  assert.equal(await page.evaluate(() => window.copiedTableText.split('\n')[0]),
+    'Label\tBegin\tDuration\tStatus\tAttributes · preview', 'filtering a hidden field keeps the chosen columns');
+  console.log('1M rows: search, inspector, hidden-field filtering, and selection passed');
   await page.evaluate(() => {
     window.sortFrames = 0;
     const frame = () => {
@@ -173,7 +216,7 @@ try {
     await page.mouse.click(444, 124);
     await sorting();
     await page.screenshot({ path: `${results}/sorting-pending-dark.png` });
-    await page.mouse.click(678, 84); // Cancel in the table toolbar.
+    await page.mouse.click(1405, 89); // Cancel in the table toolbar.
   });
   await settled();
   assert.match(await state(), /column: 0, descending: false/, 'cancel retains the applied order');
@@ -213,7 +256,7 @@ try {
     };
     requestAnimationFrame(frame);
   });
-  await page.mouse.click(485, 91); // Filter follows Columns.
+  await page.mouse.click(460, 91); // Show column filters.
   await page.waitForTimeout(100);
   await page.mouse.click(535, 163); // Begin's filter input, below its header.
   await page.waitForTimeout(60);
@@ -226,10 +269,10 @@ try {
   assert.match(await state(), /first_time=Some\(500001\)/);
   assert.ok(await page.evaluate(() => window.filterFrames) >= 1, 'frames must continue during the worker scan');
   await page.screenshot({ path: `${results}/filtered-dark.png` });
-  await page.mouse.click(485, 91); // Collapsing preserves the result.
+  await page.mouse.click(460, 91); // Collapsing preserves the result.
   await page.waitForTimeout(60);
   assert.match(await state(), /rows=499999/);
-  await page.mouse.click(485, 91);
+  await page.mouse.click(460, 91);
   await page.waitForTimeout(60);
   await page.mouse.click(564, 124); // Sort matches by Begin.
   await page.waitForFunction(() => /column: 1, descending: false.*status=499999 of 1000000 rows$/.test(window.volnaCurrentState));

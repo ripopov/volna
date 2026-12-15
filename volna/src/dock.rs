@@ -1355,6 +1355,8 @@ pub(crate) struct CanvasPanelView {
     pub(crate) pipeline_order: Option<Entity<crate::pipeline_order::PipelineOrderView>>,
     pub(crate) table_columns: Option<Entity<crate::table_columns::ColumnPicker>>,
     pub(crate) table_filters: Option<Entity<crate::table_filters::FilterRow>>,
+    pub(crate) table_search: Option<Entity<gpui_kit::component::input::InputState>>,
+    pub(crate) table_jump: Option<Entity<gpui_kit::component::input::InputState>>,
     pub(crate) table_copy: Option<gpui_kit::Task<()>>,
     pub(crate) ws: WeakEntity<Workspace>,
     pub(crate) id: PanelId,
@@ -1393,6 +1395,8 @@ impl CanvasPanelView {
             focus,
             table_columns: None,
             table_filters: None,
+            table_search: None,
+            table_jump: None,
             table_copy: None,
         }
     }

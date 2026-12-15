@@ -5964,6 +5964,16 @@ fn table_column_edges_resize_fit_and_undo_without_opening_details(cx: &mut TestA
                     Some(window),
                     cx,
                 );
+                ws.dispatch(
+                    Command::Table(
+                        panel,
+                        TableCommand::ShowTransactionColumn(
+                            volna_core::table::columns::TransactionColumn::Attributes,
+                        ),
+                    ),
+                    Some(window),
+                    cx,
+                );
                 crate::theme::set(crate::theme::CoreTheme::volna(dark), cx);
                 panel
             })
@@ -6186,6 +6196,16 @@ fn table_column_edges_resize_fit_and_undo_without_opening_details(cx: &mut TestA
                 assert_eq!(ws.app.panels.len(), 1);
                 ws.dispatch(
                     Command::Table(panel, TableCommand::ResetColumns),
+                    Some(window),
+                    cx,
+                );
+                ws.dispatch(
+                    Command::Table(
+                        panel,
+                        TableCommand::ShowTransactionColumn(
+                            volna_core::table::columns::TransactionColumn::Attributes,
+                        ),
+                    ),
                     Some(window),
                     cx,
                 );
@@ -7401,12 +7421,103 @@ fn table_format_menus_preserve_rows_and_support_keyboard_and_narrow_panels(
 }
 
 #[gpui_kit::test]
+fn column_picker_refreshes_nested_fields_when_the_selection_changes(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, VisualTestContext, size};
+    use volna_core::table::TableCommand;
+    use volna_trace::data::Member;
+    use vtr::{Attribute, Recorder, SourceOptions, Status, Value};
+
+    init(cx);
+    let file = tempfile::Builder::new().suffix(".vtr").tempfile().unwrap();
+    let mut writer = vtr::Writer::create(file.path()).unwrap();
+    let track = writer
+        .transactions::<()>(SourceOptions::new("requests", None), "TX")
+        .unwrap();
+    let route = writer.intern("route").unwrap();
+    for (time, name) in [(1, "kind"), (2, "src"), (3, "dst")] {
+        let key = writer.intern(name).unwrap();
+        let tx = writer.begin_at(track, time, &(), None).unwrap();
+        writer
+            .attribute(
+                tx.owner(),
+                route,
+                Value::Map(vec![Attribute {
+                    key,
+                    value: Value::Text(format!("{name}-{time}")),
+                }]),
+            )
+            .unwrap();
+        writer.end_at(tx, time + 1, Status::Ok).unwrap();
+    }
+    writer.close().unwrap();
+    let window = RootWindow::new(cx);
+    let mut view = VisualTestContext::from_window(window.root.into(), cx);
+    view.simulate_resize(size(px(1400.0), px(700.0)));
+    let panel = window
+        .update(&mut view, |ws, window, cx| {
+            ws.set_session(OpenSpec::Path(file.path().into()).open().unwrap(), cx);
+            ws.app.sidebar_visible = false;
+            ws.dispatch(
+                Command::OpenTable {
+                    selected: a_all(vec![Member::Generator(0)]),
+                    clicked: None,
+                },
+                Some(window),
+                cx,
+            );
+            ws.app.panels.focused_id()
+        })
+        .unwrap();
+    view.run_until_parked();
+    let select = |view: &mut VisualTestContext, row| {
+        window
+            .update(view, |ws, window, cx| {
+                ws.dispatch(
+                    Command::Table(panel, TableCommand::Select(row)),
+                    Some(window),
+                    cx,
+                );
+            })
+            .unwrap();
+        view.run_until_parked();
+    };
+    select(&mut view, 1);
+    let columns = view.debug_bounds("table-columns").unwrap();
+    view.simulate_click(columns.center(), Modifiers::default());
+    view.run_until_parked();
+    select(&mut view, 2);
+    for name in ["route.src", "route.dst", "route.kind"] {
+        view.simulate_keystrokes(SELECT_ALL);
+        view.simulate_input(name);
+        view.run_until_parked();
+        view.simulate_keystrokes("enter");
+        view.run_until_parked();
+    }
+    for (index, expected) in [(2, "dst-3\t—"), (0, "—\tkind-1")] {
+        select(&mut view, index);
+        let copied = window
+            .update(&mut view, |ws, _, _| {
+                let table = ws.app.panels.get(panel).unwrap().kind.table().unwrap();
+                table.copy_tsv().unwrap()
+            })
+            .unwrap();
+        let (header, row) = copied.split_once('\n').unwrap();
+        assert!(!header.contains("route.src"));
+        assert!(
+            header.ends_with("attributes.route.dst\tattributes.route.kind"),
+            "{header}"
+        );
+        assert!(row.ends_with(expected), "{row}");
+    }
+}
+
+#[gpui_kit::test]
 fn table_attribute_picker_searches_toggles_and_preserves_selection(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, VisualTestContext, size};
     use volna_core::table::{TableCommand, columns::TransactionColumn};
     init(cx);
     for dark in [true, false] {
-        for width in [1000.0, 360.0] {
+        for width in [1440.0, 360.0] {
             let window = RootWindow::new(cx);
             let root = window.root;
             let mut vcx = VisualTestContext::from_window(root.into(), cx);
@@ -7443,10 +7554,9 @@ fn table_attribute_picker_searches_toggles_and_preserves_selection(cx: &mut Test
             let columns = vcx.debug_bounds("table-columns").expect("Columns button");
             vcx.simulate_click(columns.center(), Modifiers::default());
             vcx.update(|window, cx| window.draw(cx).clear(cx));
-            vcx.simulate_keystrokes("down space");
-            vcx.simulate_event(gpui_kit::KeyUpEvent {
-                keystroke: gpui_kit::Keystroke::parse("space").unwrap(),
-            });
+            vcx.run_until_parked();
+            vcx.simulate_input("vtr.label");
+            vcx.simulate_keystrokes("enter");
             window
                 .update(&mut vcx, |ws, _, _| {
                     assert!(
@@ -7462,16 +7572,12 @@ fn table_attribute_picker_searches_toggles_and_preserves_selection(cx: &mut Test
                     );
                 })
                 .unwrap();
-            vcx.simulate_keystrokes("space");
-            vcx.simulate_event(gpui_kit::KeyUpEvent {
-                keystroke: gpui_kit::Keystroke::parse("space").unwrap(),
+            vcx.simulate_keystrokes("enter");
+            vcx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-a backspace"
+            } else {
+                "ctrl-a backspace"
             });
-            vcx.update(|window, cx| window.draw(cx).clear(cx));
-            let add = vcx
-                .debug_bounds("add-attribute-columns")
-                .expect("Add attribute columns action");
-            vcx.simulate_click(add.center(), Modifiers::default());
-            vcx.update(|window, cx| window.draw(cx).clear(cx));
             vcx.simulate_input("unavailable attribute");
             vcx.simulate_keystrokes("enter");
             window
@@ -7548,7 +7654,7 @@ fn table_attribute_picker_searches_toggles_and_preserves_selection(cx: &mut Test
                     assert_eq!(table.active, selected);
                 })
                 .unwrap();
-            if width == 1000.0 {
+            if width == 1440.0 {
                 let (from, to) = window
                     .update(&mut vcx, |ws, _, _| {
                         let table = ws.app.panels.get(panel).unwrap().kind.table().unwrap();
@@ -7562,10 +7668,10 @@ fn table_attribute_picker_searches_toggles_and_preserves_selection(cx: &mut Test
                                 .rect;
                             gpui_kit::point(
                                 px(rect.left() + rect.width() * fraction),
-                                px(rect.top() + rect.height() * 0.5),
+                                px(rect.top() + 4.0),
                             )
                         };
-                        (point(7, 0.5), point(1, 0.25))
+                        (point(7, 0.5), point(4, 0.25))
                     })
                     .unwrap();
                 vcx.simulate_mouse_down(from, gpui_kit::MouseButton::Left, Modifiers::default());
@@ -8912,7 +9018,7 @@ fn table_mouse_and_keyboard_selection_copy_only_selected_rows(cx: &mut TestAppCo
                     TransactionColumn::Label,
                     TransactionColumn::Duration,
                     TransactionColumn::Status,
-                    TransactionColumn::Attributes,
+                    TransactionColumn::Id,
                 ] {
                     ws.dispatch(
                         Command::Table(panel, TableCommand::ToggleTransactionColumn(column)),

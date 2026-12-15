@@ -74,8 +74,11 @@ enum RowIndex {
 pub(in crate::table) struct Order {
     rows: RowIndex,
     pub sort: Option<Sort>,
-    pub filters: Vec<Option<ColumnFilter>>,
+    pub filters: Vec<(Column, ColumnFilter)>,
+    pub search: super::filter::Search,
     pub unit: crate::trace::Unit,
+    pub clock: Option<super::filter::ClockColumns>,
+    pub formats: super::format::TableFormats,
     source: Source,
     _reservation: Reservation,
 }
@@ -114,9 +117,10 @@ impl Order {
 
 pub(in crate::table) struct Query {
     pub sort: Option<Sort>,
-    pub filters: Vec<Option<ColumnFilter>>,
-    pub columns: Vec<(Column, ColumnFilter)>,
+    pub filters: Vec<(Column, ColumnFilter)>,
+    pub search: super::filter::Search,
     pub unit: crate::trace::Unit,
+    pub display: super::filter::QueryFormat,
 }
 
 pub(in crate::table) struct Job {
@@ -125,7 +129,7 @@ pub(in crate::table) struct Job {
 }
 impl Job {
     pub fn start(source: Source, len: u64, query: Query, budget: MemoryBudget) -> Result<Self> {
-        let filtered = !query.columns.is_empty();
+        let filtered = !query.filters.is_empty() || !query.search.text.is_empty();
         let reservation = budget.reserve_object(
             "table query index",
             if filtered {
@@ -141,13 +145,20 @@ impl Job {
         spawn(move || {
             let result = (|| {
                 checkpoint(&stop)?;
-                let mut program = Program::compile(&query.columns, &query.unit, &source)?;
+                let mut program =
+                    Program::compile(&query.filters, &query.unit, &source, &query.display)?;
+                let mut search = query.search.compile(&source, &query.display)?;
                 let mut scratch = String::new();
                 let matches = filtered
                     .then(|| {
                         Matches::build(
                             len,
-                            |row| program.matches(&source, row, &mut scratch),
+                            |row| {
+                                program.matches(&source, row, &mut scratch)
+                                    && search
+                                        .as_mut()
+                                        .is_none_or(|s| s.matches(&source, row, &mut scratch))
+                            },
                             &stop,
                         )
                     })
@@ -189,7 +200,10 @@ impl Job {
                     _reservation: reservation,
                     sort: query.sort,
                     filters: query.filters,
+                    search: query.search,
                     unit: query.unit,
+                    clock: query.display.clock,
+                    formats: query.display.formats,
                     source,
                 })
             })();
@@ -205,6 +219,10 @@ impl Job {
     pub fn cancel(&self) {
         self.cancel.store(true, AtomicOrdering::Relaxed);
     }
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(AtomicOrdering::Relaxed)
+    }
+
     pub fn poll(&mut self) -> Option<Result<Order>> {
         let result = match self.result.as_mut()?.try_recv() {
             Ok(result) => result,
@@ -394,8 +412,9 @@ mod tests {
             len,
             Query {
                 sort,
-                filters: vec![Some(time.clone()), Some(text.clone())],
-                columns: vec![
+                search: Default::default(),
+                display: crate::table::filter::QueryFormat::test(),
+                filters: vec![
                     (Column::Time, time),
                     (
                         Column::Signal {

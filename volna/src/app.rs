@@ -320,6 +320,7 @@ pub struct Workspace {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) windows: crate::native_windows::Windows,
     pub embedded: bool,
+    pub(crate) statusbar_inset: f32,
     pub(crate) cli_policy: bool,
     menu_generation: Option<MenuKey>,
     tooltip_timer: Option<(Instant, gpui_kit::Task<()>)>,
@@ -553,17 +554,17 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-v", PasteSignals, Some("Waves && !Table && !Input")),
         KeyBinding::new("cmd-a", SelectAll, Some("Waves && !Input")),
         KeyBinding::new("ctrl-a", SelectAll, Some("Waves && !Input")),
-        KeyBinding::new("escape", ClearSelection, Some("Waves && !Input")),
+        KeyBinding::new("escape", ClearSelection, Some("Waves && !Table && !Input")),
         KeyBinding::new("t", CycleFormat, Some("Waves && !Input")),
         KeyBinding::new("a", ToggleAnalog, Some("Waves && !Input")),
         KeyBinding::new("shift-a", ToggleStack, Some("Waves && !Input")),
         KeyBinding::new("shift-o", ToggleOverlaid, Some("Waves && !Input")),
-        KeyBinding::new("enter", ShowTransaction, Some("Waves && !Input")),
-        KeyBinding::new("up", MoveSelectionUp, Some("Waves && !Input")),
-        KeyBinding::new("down", MoveSelectionDown, Some("Waves && !Input")),
+        KeyBinding::new("enter", ShowTransaction, Some("Waves && !Table && !Input")),
+        KeyBinding::new("up", MoveSelectionUp, Some("Waves && !Table && !Input")),
+        KeyBinding::new("down", MoveSelectionDown, Some("Waves && !Table && !Input")),
         KeyBinding::new("]", NextCycle, Some("Waves && !Input")),
         KeyBinding::new("[", PrevCycle, Some("Waves && !Input")),
-        KeyBinding::new("g", GroupSelection, Some("Waves && !Input")),
+        KeyBinding::new("g", GroupSelection, Some("Waves && !Table && !Input")),
         KeyBinding::new("shift-g", Ungroup, Some("Waves && !Input")),
         KeyBinding::new("f2", RenameGroup, Some("Waves && !Input")),
         KeyBinding::new("alt-left", FoldGroupDeep, Some("Waves && !Input")),
@@ -757,6 +758,7 @@ impl Workspace {
             #[cfg(not(target_family = "wasm"))]
             windows: crate::native_windows::Windows::new(window.window_handle()),
             embedded: false,
+            statusbar_inset: 0.0,
             cli_policy: false,
             menu_generation: None,
             tooltip_timer: None,
@@ -2385,6 +2387,7 @@ impl Workspace {
         }
         let right = div()
             .debug_selector(|| "status-right".into())
+            .mr(px(self.statusbar_inset))
             .flex()
             .flex_none()
             .items_center()

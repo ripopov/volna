@@ -15,27 +15,34 @@ pub struct ColumnHeader {
     pub title: Rect,
     pub sort_icon: Rect,
     pub sort_target: Rect,
+    pub filter: Option<Rect>,
     pub format: Option<Rect>,
 }
 
 impl ColumnHeader {
-    pub const FORMAT_WIDTH: f32 = 0.0;
+    const PADDING: f32 = 8.0;
+    const BUTTON_SIZE: f32 = 24.0;
+    const TITLE_GAP: f32 = 6.0;
+
+    pub(super) fn width_for_title(text_width: f32) -> f32 {
+        (text_width + 2.0 * (Self::PADDING + Self::BUTTON_SIZE) + Self::TITLE_GAP).ceil()
+    }
 
     #[must_use]
     pub fn minimum_width(has_format: bool) -> f32 {
         if has_format { 64.0 } else { MIN_COLUMN_WIDTH }
     }
 
-    pub(super) fn new(rect: Rect, has_format: bool, zoom: f32) -> Self {
-        let pad = 8.0 * zoom;
+    pub(super) fn new(rect: Rect, has_format: bool, show_filter: bool, zoom: f32) -> Self {
+        let pad = Self::PADDING * zoom;
         let center_y = rect.top() + rect.height() * 0.5;
         let right = rect.right() - pad;
-        let sort_size = 24.0 * zoom;
+        let size = Self::BUTTON_SIZE * zoom;
         let sort_target = Rect::from_xywh(
-            (right - sort_size).max(rect.left()),
-            center_y - sort_size * 0.5,
-            sort_size,
-            sort_size,
+            (right - size).max(rect.left()),
+            center_y - size * 0.5,
+            size,
+            size,
         );
         let sort_icon = Rect::from_xywh(
             sort_target.left() + 4.0 * zoom,
@@ -43,7 +50,10 @@ impl ColumnHeader {
             16.0 * zoom,
             16.0 * zoom,
         );
-        let title_right = sort_target.left() - 6.0 * zoom;
+        let filter = (show_filter && rect.width() >= Self::minimum_width(has_format) * zoom + size)
+            .then(|| Rect::from_xywh(sort_target.left() - size, sort_target.top(), size, size));
+        let controls_left = filter.unwrap_or(sort_target).left();
+        let title_right = controls_left - Self::TITLE_GAP * zoom;
         let title = Rect::from_xywh(
             rect.left() + pad,
             rect.top(),
@@ -53,15 +63,16 @@ impl ColumnHeader {
         let format = has_format.then(|| {
             Rect::from_xywh(
                 rect.left() + 4.0 * zoom,
-                center_y - 12.0 * zoom,
-                (sort_target.left() - rect.left() - 8.0 * zoom).max(0.0),
-                24.0 * zoom,
+                sort_target.top(),
+                (controls_left - rect.left() - pad).max(0.0),
+                size,
             )
         });
         Self {
             title,
             sort_icon,
             sort_target,
+            filter,
             format,
         }
     }
@@ -165,7 +176,6 @@ pub struct TableLayout {
     pub vertical_thumb: Rect,
     pub horizontal_bar: Rect,
     pub horizontal_thumb: Rect,
-    pub status: Rect,
     pub columns: Vec<ColumnRect>,
     pub row_height: f32,
     pub horizontal: f32,

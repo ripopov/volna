@@ -1,19 +1,22 @@
-//! GPUI chrome for the reduced table.
+//! Search, field selection and row actions for native and web tables.
+
+use std::fmt::Write;
 
 use crate::dock::CanvasPanelView;
+use crate::table_columns::Mode;
 use crate::theme::theme;
 use crate::ui::action_button;
 use gpui_kit::component::{
-    Disableable, Selectable, Sizable, WindowExt,
+    Selectable, Sizable,
     button::{Button, ButtonVariants},
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Empty, Entity, Focusable, Window, div, px};
 use volna_core::Command;
 use volna_core::icons::IconName;
-use volna_core::table::{TableCommand, TableState};
+use volna_core::table::{TableCommand, TableModel, TableState};
 
 pub(crate) fn format_menu(
     mut menu: PopupMenu,
@@ -139,6 +142,51 @@ pub(crate) fn init(cx: &mut gpui_kit::App) {
     ]);
 }
 
+fn table_status(table: &TableModel) -> String {
+    let selected = table.selection_count();
+    let mut status = table.status();
+    if selected > 0 {
+        use volna_core::table::RowIdentity;
+        write!(status, " · {selected} selected").expect("String write");
+        if table.applied_filter_count() > 0 || !table.search().is_empty() {
+            status.push_str(" · Copy includes visible rows only");
+        }
+        match table.active.as_ref() {
+            Some(RowIdentity::Transaction(id)) => {
+                write!(status, " · ID {}", id.0).expect("String write");
+            }
+            Some(RowIdentity::SignalTime(time)) => {
+                write!(status, " · @{time}").expect("String write");
+            }
+            None => {}
+        }
+    }
+    status
+}
+
+fn filter_chips(table: &TableModel) -> impl Iterator<Item = (usize, String)> + '_ {
+    table.filters.iter().enumerate().filter_map(|(i, f)| {
+        let filter = f.as_ref()?;
+        if table.filters_visible && table.columns.is_visible(i) {
+            return None;
+        }
+        use volna_core::table::filter::{FilterMode, Missing};
+        let missing = match filter.missing {
+            Missing::Only => "missing only",
+            Missing::Include => " + missing",
+            Missing::Exclude => "",
+        };
+        let text = if filter.missing == Missing::Only {
+            missing.to_string()
+        } else if filter.mode == FilterMode::Expression {
+            format!("{}{missing}", filter.query)
+        } else {
+            format!("{} {}{}", filter.mode.badge(), filter.query, missing)
+        };
+        Some((i, format!("{} · {text}", table.column_header_title(i))))
+    })
+}
+
 impl CanvasPanelView {
     fn table_command(&self, command: TableCommand, window: &mut Window, cx: &mut Context<Self>) {
         drop(self.ws.update(cx, |ws, cx| {
@@ -159,50 +207,188 @@ impl CanvasPanelView {
         let Some(owner) = self.ws.upgrade() else {
             return Empty.into_any_element();
         };
+        let id = self.id;
+        let generation = self.generation;
+        let (search, jump) = self.table_inputs(window, cx);
+        let (filters, picker) = self.table_controls(window, cx);
+        let mode = picker.read(cx).mode();
         let Some(table) = owner
             .read(cx)
             .app
             .panels
-            .get(self.id)
-            .and_then(|panel| panel.kind.table())
+            .get(id)
+            .and_then(|p| p.kind.table())
         else {
             return Empty.into_any_element();
         };
+        let ordinal = table.active_ordinal();
         let t = *theme(cx);
-        let has_selection = table.active.is_some();
-        let failed = matches!(table.state, TableState::Failed(_) | TableState::Refused(_))
-            || table.query_error.is_some();
-        let loading = matches!(table.state, TableState::Loading) || table.querying();
-        let number_format = table.number_format();
+        let is_generator = table.source.generator_track().is_some();
+        let activity = if matches!(table.state, TableState::Loading) || table.querying() {
+            Some(("Cancel", TableCommand::Cancel))
+        } else if matches!(table.state, TableState::Failed(_) | TableState::Refused(_))
+            || table.query_error.is_some()
+        {
+            Some(("Retry", TableCommand::Retry))
+        } else {
+            None
+        };
+        let no_matches = matches!(table.state, TableState::Ready)
+            && activity.is_none()
+            && table.is_empty()
+            && (!table.search().is_empty() || table.active_filter_count() > 0);
         let filters_visible = table.filters_visible;
-        let filter_count = table.active_filter_count();
+        let toolbar = self.table_toolbar(&owner, table, &search, mode, activity, cx);
+        let chips = Self::table_filter_chips(table, cx);
+        let extra = Self::hidden_filter_editor(table, &filters, cx);
+        let footer = Self::table_footer(table, ordinal, mode, &jump, cx);
+
+        if !search.read(cx).focus_handle(cx).is_focused(window)
+            && search.read(cx).value().as_ref() != table.search()
+        {
+            let text = table.search().to_owned();
+            search.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+        let position = ordinal.map(|o| (o + 1).to_string()).unwrap_or_default();
+        if !jump.read(cx).focus_handle(cx).is_focused(window)
+            && jump.read(cx).value().as_ref() != position
+        {
+            jump.update(cx, |input, cx| input.set_value(position, window, cx));
+        }
+
+        let canvas = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                crate::canvas::PanelCanvas::new(owner.clone(), id, generation)
+                    .table(self.focus.clone(), filters),
+            )
+            .when(no_matches, |el| {
+                let top = volna_core::table::layout::HEADER_HEIGHT
+                    + if filters_visible {
+                        volna_core::table::layout::FILTER_HEIGHT
+                    } else {
+                        0.0
+                    };
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px((top + 8.0) * t.zoom))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .text_color(t.panel.text_muted)
+                        .child("No matching rows")
+                        .child(
+                            Button::new("table-show-all")
+                                .small()
+                                .label("Clear search and filters")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.table_command(TableCommand::ClearFilters, window, cx);
+                                    view.table_command(
+                                        TableCommand::Search(String::new()),
+                                        window,
+                                        cx,
+                                    );
+                                    view.focus.focus(window, cx);
+                                })),
+                        ),
+                )
+            });
+        let body = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(canvas)
+            .when(mode.is_some(), |el| {
+                el.child(
+                    div()
+                        .w(px(340.0 * t.zoom))
+                        .max_w_full()
+                        .h_full()
+                        .min_w_0()
+                        .child(picker),
+                )
+            });
+
+        div()
+            .id(("table-panel", id.0))
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus)
+            .key_context("Waves Table")
+            .on_key_down(cx.listener(move |view, event, window, cx| {
+                view.table_key_down(event, ordinal.is_some(), is_generator, window, cx);
+            }))
+            .child(toolbar)
+            .when_some(chips, gpui_kit::ParentElement::child)
+            .when_some(extra, gpui_kit::ParentElement::child)
+            .child(body)
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn table_controls(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<crate::table_filters::FilterRow>,
+        Entity<crate::table_columns::ColumnPicker>,
+    ) {
         let filters = self
             .table_filters
             .get_or_insert_with(|| {
-                cx.new(|cx| {
+                let filters = cx.new(|cx| {
                     crate::table_filters::FilterRow::new(
                         self.ws.clone(),
                         self.id,
                         self.generation,
                         cx,
                     )
-                })
+                });
+                cx.observe(&filters, |_, _, cx| cx.notify()).detach();
+                filters
             })
             .clone();
         let picker = self
             .table_columns
             .get_or_insert_with(|| {
-                cx.new(|cx| {
+                let picker = cx.new(|cx| {
                     crate::table_columns::ColumnPicker::new(
                         self.ws.clone(),
                         self.id,
                         self.generation,
+                        filters.clone(),
+                        self.focus.clone(),
                         window,
                         cx,
                     )
-                })
+                });
+                cx.observe(&picker, |_, _, cx| cx.notify()).detach();
+                picker
             })
             .clone();
+        (filters, picker)
+    }
+
+    fn table_toolbar(
+        &self,
+        owner: &Entity<crate::app::Workspace>,
+        table: &TableModel,
+        search: &Entity<InputState>,
+        mode: Option<Mode>,
+        activity: Option<(&'static str, TableCommand)>,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Div {
+        let t = *theme(cx);
+        let filter_count = table.active_filter_count();
         let id = self.id;
         let generation = self.generation;
         let mut toolbar = div()
@@ -213,6 +399,418 @@ impl CanvasPanelView {
             .px_2()
             .min_h(px(32.0 * t.zoom))
             .flex_none();
+        let search_input = Input::new(search)
+            .small()
+            .aria_label("Search visible columns")
+            .prefix(gpui_kit::component::Icon::empty().path(IconName::Search.path()))
+            .when(!table.search().is_empty(), |input| {
+                input.suffix(
+                    Button::new("clear-search")
+                        .small()
+                        .compact()
+                        .ghost()
+                        .icon(gpui_kit::component::Icon::empty().path(IconName::X.path()))
+                        .accessibility_label("Clear search")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.focus.focus(window, cx);
+                            view.table_command(TableCommand::Search(String::new()), window, cx);
+                        })),
+                )
+            });
+        let search_field = div()
+            .id("table-search")
+            .flex_1()
+            .min_w(px(95.0 * t.zoom))
+            .max_w(px(230.0 * t.zoom))
+            .tooltip(|window, cx| {
+                let hint = "Search displayed text in visible columns · Enter to apply";
+                gpui_kit::component::tooltip::Tooltip::new(hint).build(window, cx)
+            })
+            .child(search_input);
+        toolbar = toolbar
+            .child(search_field)
+            .child(
+                action_button(
+                    "table-filter",
+                    gpui_kit::component::Icon::empty().path(IconName::ListFilter.path()),
+                    cx,
+                )
+                .label(if filter_count == 0 {
+                    "Filter".to_owned()
+                } else {
+                    format!("Filter · {filter_count}")
+                })
+                .ghost()
+                .selected(table.filters_visible)
+                .toggled(table.filters_visible)
+                .accessibility_label(if table.filters_visible {
+                    "Hide column filters"
+                } else {
+                    "Show column filters"
+                })
+                .tooltip("Show or hide column filters · Applied filters stay active")
+                .debug_selector(|| "table-filter".into())
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.table_command(TableCommand::ToggleFilters, window, cx);
+                })),
+            )
+            .when(filter_count > 0, |el| {
+                el.child(
+                    Button::new("table-clear-filters")
+                        .label("Clear filters")
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.table_command(TableCommand::ClearFilters, window, cx);
+                        })),
+                )
+            })
+            .child(
+                action_button(
+                    "table-number-format",
+                    gpui_kit::component::Icon::empty().path(IconName::Hash.path()),
+                    cx,
+                )
+                .label(table.number_format())
+                .accessibility_label(format!("Default number format: {}", table.number_format()))
+                .ghost()
+                .tooltip("Default number format · Preserves column overrides")
+                .debug_selector(|| "table-number-format".into())
+                .dropdown_menu({
+                    let owner = owner.clone();
+                    move |menu, window, cx| {
+                        format_menu(menu, &owner, id, generation, None, window, cx)
+                    }
+                }),
+            )
+            .child(div().flex_1())
+            .child(
+                action_button(
+                    "table-columns",
+                    gpui_kit::component::Icon::empty().path(IconName::TableColumns.path()),
+                    cx,
+                )
+                .label(format!(
+                    "Columns · {}",
+                    table.columns.visible_indices().count()
+                ))
+                .ghost()
+                .selected(matches!(mode, Some(Mode::Fields | Mode::Visible)))
+                .debug_selector(|| "table-columns".into())
+                .on_click(
+                    cx.listener(|view, _, window, cx| view.toggle_picker(Mode::Fields, window, cx)),
+                ),
+            );
+        if let Some((label, command)) = activity {
+            toolbar = toolbar.child(
+                Button::new("table-retry")
+                    .label(label)
+                    .ghost()
+                    .small()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.table_command(command.clone(), window, cx);
+                    })),
+            );
+        }
+
+        toolbar
+    }
+
+    fn table_filter_chips(table: &TableModel, cx: &Context<Self>) -> Option<AnyElement> {
+        let mut chip_data = filter_chips(table).peekable();
+        chip_data.peek()?;
+        let t = *theme(cx);
+        let mut chips = div()
+            .id("table-chips")
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .overflow_x_scroll()
+            .flex_none();
+        for (i, label) in chip_data {
+            let text = volna_core::data::text::truncate_ref(&label, 64);
+            chips = chips.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .bg(t.selection.bg)
+                    .rounded_sm()
+                    .child(
+                        Button::new(("edit-filter", i))
+                            .small()
+                            .ghost()
+                            .label(text)
+                            .tooltip(label)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.table_filters
+                                    .as_ref()
+                                    .unwrap()
+                                    .update(cx, |f, cx| f.edit(i, window, cx));
+                            })),
+                    )
+                    .child(
+                        Button::new(("erase-filter", i))
+                            .small()
+                            .compact()
+                            .ghost()
+                            .icon(gpui_kit::component::Icon::empty().path(IconName::X.path()))
+                            .accessibility_label("Remove filter")
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.table_command(
+                                    TableCommand::SetFilter {
+                                        source_index: i,
+                                        filter: None,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            );
+        }
+        Some(chips.into_any_element())
+    }
+
+    fn hidden_filter_editor(
+        table: &TableModel,
+        filters: &Entity<crate::table_filters::FilterRow>,
+        cx: &Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        let i = filters.read(cx).extra()?;
+        let t = *theme(cx);
+        if i >= table.columns.len() || table.columns.is_visible(i) {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .h(px(32.0 * t.zoom))
+                .child(
+                    div()
+                        .max_w(px(200.0 * t.zoom))
+                        .truncate()
+                        .child(table.column_title(i).to_owned()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .child(filters.read(cx).extra_input()?),
+                )
+                .child(
+                    Button::new("close-extra")
+                        .small()
+                        .ghost()
+                        .label("Close")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.table_filters
+                                .as_ref()
+                                .unwrap()
+                                .update(cx, super::table_filters::FilterRow::dismiss);
+                        })),
+                ),
+        )
+    }
+
+    fn table_key_down(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        has_active: bool,
+        is_generator: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use volna_core::table::RowNavigation;
+        if self
+            .table_columns
+            .as_ref()
+            .is_some_and(|p| p.read(cx).contains_focus(window, cx))
+        {
+            return;
+        }
+        if [&self.table_search, &self.table_jump].iter().any(|input| {
+            input
+                .as_ref()
+                .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+        }) {
+            if event.keystroke.key == "escape" {
+                self.focus.focus(window, cx);
+                cx.notify();
+            }
+            return;
+        }
+        if self
+            .table_filters
+            .as_ref()
+            .is_some_and(|row| row.read(cx).contains_focus(window, cx))
+        {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = crate::app::to_modifiers(event.keystroke.modifiers);
+        let direction = match key {
+            "home" => Some(RowNavigation::First),
+            "end" => Some(RowNavigation::Last),
+            "up" => Some(RowNavigation::Previous),
+            "down" => Some(RowNavigation::Next),
+            "pageup" => Some(RowNavigation::Page(-1)),
+            "pagedown" => Some(RowNavigation::Page(1)),
+            _ => None,
+        };
+        if key == "escape"
+            && let Some(p) = &self.table_columns
+            && p.read(cx).mode().is_some()
+        {
+            p.update(cx, |p, cx| p.close(window, cx));
+            cx.stop_propagation();
+        } else if matches!(key, "/" | "g") && !modifiers.secondary() {
+            let input = if key == "/" {
+                &self.table_search
+            } else {
+                &self.table_jump
+            };
+            if let Some(input) = input {
+                if key == "g" {
+                    input.update(cx, |field, cx| field.set_value("", window, cx));
+                }
+                input.read(cx).focus_handle(cx).focus(window, cx);
+            }
+            cx.stop_propagation();
+        } else if key == "enter" && has_active {
+            if modifiers.secondary() && is_generator {
+                self.show_transaction(window, cx);
+            } else {
+                self.toggle_picker(Mode::Inspect, window, cx);
+            }
+            cx.stop_propagation();
+        } else if key == "escape" {
+            self.table_command(TableCommand::ClearSelection, window, cx);
+            cx.stop_propagation();
+        } else if let Some(direction) = direction {
+            self.table_command(
+                TableCommand::Navigate {
+                    direction,
+                    extend: modifiers.shift,
+                },
+                window,
+                cx,
+            );
+            cx.stop_propagation();
+        } else if key.eq_ignore_ascii_case("c") && modifiers.secondary() {
+            self.copy_table_row(cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn table_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<InputState>, Entity<InputState>) {
+        let search = self
+            .table_search
+            .get_or_insert_with(|| {
+                let input = cx
+                    .new(|cx| InputState::new(window, cx).placeholder("Search visible values · /"));
+                cx.subscribe_in(&input, window, |view, input, event, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let text = input.read(cx).value().to_string();
+                        view.table_command(TableCommand::Search(text), window, cx);
+                        let focus = view.focus.clone();
+                        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+                    }
+                })
+                .detach();
+                input
+            })
+            .clone();
+        let jump = self
+            .table_jump
+            .get_or_insert_with(|| {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Row"));
+                cx.subscribe_in(&input, window, |view, input, event, window, cx| {
+                    if !matches!(event, InputEvent::PressEnter { .. }) {
+                        return;
+                    }
+                    let row = input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|v| v.checked_sub(1));
+                    drop(view.ws.update(cx, |ws, cx| {
+                        let command = match row {
+                            Some(i)
+                                if ws
+                                    .app
+                                    .panels
+                                    .get(view.id)
+                                    .and_then(|p| p.kind.table())
+                                    .is_some_and(|t| i < t.len()) =>
+                            {
+                                Command::Table(view.id, TableCommand::GoTo(i))
+                            }
+                            _ => Command::Notice(
+                                "Choose a row within this table, starting at 1.".into(),
+                            ),
+                        };
+                        ws.dispatch_if_current(view.generation, command, Some(window), cx);
+                    }));
+                    let focus = view.focus.clone();
+                    window.on_next_frame(move |window, cx| focus.focus(window, cx));
+                })
+                .detach();
+                input
+            })
+            .clone();
+        (search, jump)
+    }
+
+    fn table_footer(
+        table: &TableModel,
+        ordinal: Option<u64>,
+        mode: Option<Mode>,
+        jump: &Entity<InputState>,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Div {
+        let t = *theme(cx);
+        let selected = table.selection_count();
+        let status = table_status(table);
+        let narrow = table.layout.bounds.width() < 520.0 * t.zoom;
+        let mut footer = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .min_h(px(30.0 * t.zoom))
+            .flex_none()
+            .bg(t.panel.bg)
+            .text_color(t.panel.text_muted)
+            .text_size(px(t.ui_size_small))
+            .child(
+                div()
+                    .id("table-status")
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .child(status.clone())
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(status.clone()).build(window, cx)
+                    }),
+            )
+            .when(!narrow, |el| el.child("Row"))
+            .child(
+                div()
+                    .w(px(if narrow { 58.0 } else { 78.0 } * t.zoom))
+                    .child(Input::new(jump).small().aria_label("Go to row")),
+            );
         for (name, icon, tooltip, command) in [
             (
                 "table-first",
@@ -251,8 +849,10 @@ impl CanvasPanelView {
                 },
             ),
         ] {
-            let owner = owner.clone();
-            toolbar = toolbar.child(
+            if narrow && matches!(name, "table-first" | "table-last") {
+                continue;
+            }
+            footer = footer.child(
                 action_button(
                     name,
                     gpui_kit::component::Icon::empty().path(icon.path()),
@@ -260,199 +860,41 @@ impl CanvasPanelView {
                 )
                 .tooltip(tooltip)
                 .ghost()
-                .on_click(move |_, window, cx| {
-                    owner.update(cx, |ws, cx| {
-                        ws.dispatch_if_current(
-                            generation,
-                            Command::Table(id, command.clone()),
-                            Some(window),
-                            cx,
-                        );
-                    });
-                }),
-            );
-        }
-        toolbar = toolbar
-            .child(
-                Button::new("table-go-to")
-                    .label("Go to…")
-                    .ghost()
-                    .small()
-                    .on_click(cx.listener(|view, _, window, cx| view.table_go_to(window, cx))),
-            )
-            .child(crate::table_columns::ColumnPicker::popover(picker, cx))
-            .child(
-                action_button(
-                    "table-filter",
-                    gpui_kit::component::Icon::empty().path(IconName::ListFilter.path()),
-                    cx,
-                )
-                .label(if filter_count == 0 {
-                    "Filter".to_owned()
-                } else {
-                    format!("Filter · {filter_count}")
-                })
-                .ghost()
-                .selected(filters_visible)
-                .toggled(filters_visible)
-                .accessibility_label(if filters_visible {
-                    "Hide column filters"
-                } else {
-                    "Show column filters"
-                })
-                .tooltip("Show or hide column filters; applied filters stay active")
-                .debug_selector(|| "table-filter".into())
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.table_command(TableCommand::ToggleFilters, window, cx);
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.table_command(command.clone(), window, cx);
                 })),
-            )
-            .when(filter_count > 0, |el| {
-                el.child(
-                    Button::new("table-clear-filters")
-                        .label("Clear filters")
-                        .ghost()
-                        .small()
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.table_command(TableCommand::ClearFilters, window, cx);
-                        })),
-                )
-            })
-            .child(
-                action_button(
-                    "table-number-format",
-                    gpui_kit::component::Icon::empty().path(IconName::Hash.path()),
-                    cx,
-                )
-                .label(number_format)
-                .accessibility_label(format!("Default number format: {number_format}"))
-                .ghost()
-                .tooltip("Default format for numeric columns; column overrides are preserved")
-                .debug_selector(|| "table-number-format".into())
-                .dropdown_menu({
-                    let owner = owner.clone();
-                    move |menu, window, cx| {
-                        format_menu(menu, &owner, id, generation, None, window, cx)
-                    }
-                }),
-            )
-            .child(
-                action_button(
-                    "table-details",
-                    gpui_kit::component::Icon::empty().path(IconName::TableDetails.path()),
-                    cx,
-                )
-                .label("Details")
-                .ghost()
-                .disabled(!has_selection)
-                .tooltip("Show this record in a Transaction panel (Enter)")
-                .on_click(cx.listener(|view, _, window, cx| view.show_transaction(window, cx))),
-            );
-        if failed || loading {
-            let command = if loading {
-                TableCommand::Cancel
-            } else {
-                TableCommand::Retry
-            };
-            toolbar = toolbar.child(
-                Button::new("table-retry")
-                    .label(if loading { "Cancel" } else { "Retry" })
-                    .ghost()
-                    .small()
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.table_command(command.clone(), window, cx);
-                    })),
             );
         }
-
-        let canvas = div().flex_1().min_h_0().overflow_hidden().child(
-            crate::canvas::PanelCanvas::new(owner.clone(), id, generation)
-                .table(self.focus.clone(), filters),
-        );
-        let body = div().flex().flex_1().min_h_0().child(canvas);
-
-        div()
-            .id(("table-panel", id.0))
-            .size_full()
-            .flex()
-            .flex_col()
-            .track_focus(&self.focus)
-            .key_context(
-                if self
-                    .table_columns
-                    .as_ref()
-                    .is_some_and(|picker| picker.read(cx).is_open())
-                {
-                    "TableColumns"
-                } else {
-                    "Waves Table"
-                },
-            )
-            .on_key_down(
-                cx.listener(|view, event: &gpui_kit::KeyDownEvent, window, cx| {
-                    if view
-                        .table_columns
-                        .as_ref()
-                        .is_some_and(|picker| picker.read(cx).is_open())
-                    {
-                        return;
-                    }
-                    if view
-                        .table_filters
-                        .as_ref()
-                        .is_some_and(|row| row.read(cx).contains_focus(window, cx))
-                    {
-                        return;
-                    }
-                    let key = event.keystroke.key.as_str();
-                    let modifiers = crate::app::to_modifiers(event.keystroke.modifiers);
-                    let mut command = match key {
-                        "home" => Some(TableCommand::Navigate {
-                            direction: volna_core::table::RowNavigation::First,
-                            extend: false,
-                        }),
-                        "end" => Some(TableCommand::Navigate {
-                            direction: volna_core::table::RowNavigation::Last,
-                            extend: false,
-                        }),
-                        "up" => Some(TableCommand::Navigate {
-                            direction: volna_core::table::RowNavigation::Previous,
-                            extend: false,
-                        }),
-                        "down" => Some(TableCommand::Navigate {
-                            direction: volna_core::table::RowNavigation::Next,
-                            extend: false,
-                        }),
-                        "pageup" => Some(TableCommand::Navigate {
-                            direction: volna_core::table::RowNavigation::Page(-1),
-                            extend: false,
-                        }),
-                        "pagedown" => Some(TableCommand::Navigate {
-                            direction: volna_core::table::RowNavigation::Page(1),
-                            extend: false,
-                        }),
-                        "escape" => Some(TableCommand::ClearSelection),
-                        _ => None,
-                    };
-                    if modifiers.shift
-                        && let Some(TableCommand::Navigate { extend, .. }) = &mut command
-                    {
-                        *extend = true;
-                    }
-                    if key == "enter" {
-                        view.show_transaction(window, cx);
-                        cx.stop_propagation();
-                    } else if let Some(command) = command {
-                        view.table_command(command, window, cx);
-                        cx.stop_propagation();
-                    } else if key.eq_ignore_ascii_case("c") && modifiers.secondary() {
-                        view.copy_table_row(cx);
-                        cx.stop_propagation();
-                    }
-                }),
-            )
-            .child(toolbar)
-            .child(body)
-            .into_any_element()
+        if ordinal.is_some() || selected > 0 {
+            footer = footer.child(
+                Button::new("copy-table")
+                    .small()
+                    .ghost()
+                    .label(if narrow {
+                        "Copy".to_owned()
+                    } else if selected > 1 {
+                        format!("Copy {selected} rows")
+                    } else {
+                        "Copy TSV".to_owned()
+                    })
+                    .tooltip("Copy selected rows with headings")
+                    .on_click(cx.listener(|view, _, _, cx| view.copy_table_row(cx))),
+            );
+            if ordinal.is_some() {
+                footer = footer.child(
+                    Button::new("inspect-table")
+                        .small()
+                        .ghost()
+                        .label("Inspect")
+                        .selected(mode == Some(Mode::Inspect))
+                        .tooltip("Inspect selected row (Enter)")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.toggle_picker(Mode::Inspect, window, cx);
+                        })),
+                );
+            }
+        }
+        footer
     }
 
     fn show_transaction(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -491,52 +933,9 @@ impl CanvasPanelView {
         }));
     }
 
-    fn table_go_to(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(owner) = self.ws.upgrade() else {
-            return;
-        };
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("1-based row number"));
-        let input_focus = input.read(cx).focus_handle(cx);
-        let id = self.id;
-        let generation = self.generation;
-        let return_focus = self.focus.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let owner = owner.clone();
-            let input = input.clone();
-            let return_focus = return_focus.clone();
-            dialog
-                .title("Go to row")
-                .child(Input::new(&input))
-                .on_ok(move |_, window, cx| {
-                    let value = input.read(cx).value().trim().parse::<u64>();
-                    match value.ok().and_then(|row| row.checked_sub(1)) {
-                        Some(row) => owner.update(cx, |ws, cx| {
-                            let in_range = ws
-                                .app
-                                .panels
-                                .get(id)
-                                .and_then(|panel| panel.kind.table())
-                                .is_some_and(|table| row < table.len());
-                            let command = if in_range {
-                                Command::Table(id, TableCommand::GoTo(row))
-                            } else {
-                                Command::Notice("Choose a row within this table.".into())
-                            };
-                            ws.dispatch_if_current(generation, command, Some(window), cx);
-                        }),
-                        None => owner.update(cx, |ws, cx| {
-                            ws.dispatch_if_current(
-                                generation,
-                                Command::Notice("Choose a whole row number starting at 1.".into()),
-                                Some(window),
-                                cx,
-                            );
-                        }),
-                    }
-                    window.focus(&return_focus, cx);
-                    true
-                })
-        });
-        window.focus(&input_focus, cx);
+    fn toggle_picker(&self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = &self.table_columns {
+            picker.update(cx, |picker, cx| picker.toggle(mode, window, cx));
+        }
     }
 }

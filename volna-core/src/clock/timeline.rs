@@ -36,6 +36,7 @@ pub struct CycleAt {
 pub struct ClockTimeline {
     stretches: Vec<Stretch>,
     open: bool,
+    shortest_interval: u64,
 }
 
 impl ClockTimeline {
@@ -43,6 +44,7 @@ impl ClockTimeline {
         raw.sort_unstable();
         let mut stretches = Vec::with_capacity(raw.len());
         let mut cycle = 0u64;
+        let mut shortest_interval = u64::MAX;
         let mut prev_end: Option<u64> = None;
         for (begin, end, period) in raw {
             if end < begin
@@ -55,6 +57,12 @@ impl ClockTimeline {
             }
             if prev_end.is_some_and(|p| begin <= p) {
                 return Err(anyhow::anyhow!("clock stretches overlap"));
+            }
+            if end > begin {
+                shortest_interval = shortest_interval.min(period);
+            }
+            if let Some(previous) = prev_end {
+                shortest_interval = shortest_interval.min(begin - previous);
             }
             let s = Stretch {
                 begin,
@@ -79,8 +87,16 @@ impl ClockTimeline {
         }
         Ok(ClockTimeline {
             open: open && !stretches.is_empty(),
+            shortest_interval,
             stretches,
         })
+    }
+
+    /// Bound a duration across changing clock rates without scanning transactions.
+    pub(crate) fn cycle_bound(&self, ticks: u64) -> u64 {
+        ticks
+            .div_ceil(self.shortest_interval.max(1))
+            .min(self.edge_count().saturating_sub(1))
     }
 
     #[must_use]

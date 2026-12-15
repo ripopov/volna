@@ -7,6 +7,13 @@ use super::transactions::{
     AttributeSummary, AttributeType, Relation, TrackRef, Transaction, TransactionRef,
 };
 
+struct Coverage {
+    value_type: AttributeType,
+    first: usize,
+    last: usize,
+    rows: usize,
+}
+
 const SCAN_LEAVES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -31,6 +38,7 @@ pub struct LoadedGenerator {
     generator: TrackRef,
     transactions: Vec<Transaction>,
     attributes: Vec<AttributeSummary>,
+    pub max_duration: u64,
     by_id: HashMap<TransactionRef, (usize, TrackRef)>,
     parents: HashMap<TransactionRef, TransactionLocation>,
     // Resource tracks can display their occupants without loading the owners' full tracks.
@@ -148,20 +156,33 @@ impl LoadedGenerator {
     ) -> anyhow::Result<Self> {
         let mut by_id = HashMap::with_capacity(transactions.len());
         let mut previous = None;
-        let mut attributes: HashMap<&str, (AttributeType, usize)> = HashMap::new();
+        let mut max_duration = 0;
+        let mut attributes: HashMap<&str, Coverage> = HashMap::new();
         for (index, tx) in transactions.iter().enumerate() {
             checkpoint().await;
+            if tx.status != vtr::Status::Open {
+                max_duration = max_duration.max(tx.end.saturating_sub(tx.begin));
+            }
             for attribute in &tx.attributes {
                 checkpoint().await;
                 let kind = AttributeType::of(&attribute.value);
                 attributes
                     .entry(&attribute.key)
-                    .and_modify(|(seen, _)| {
-                        if *seen != kind {
-                            *seen = AttributeType::Mixed;
+                    .and_modify(|coverage| {
+                        if coverage.last != index {
+                            coverage.last = index;
+                            coverage.rows += 1;
+                        }
+                        if coverage.value_type != kind {
+                            coverage.value_type = AttributeType::Mixed;
                         }
                     })
-                    .or_insert((kind, index));
+                    .or_insert(Coverage {
+                        value_type: kind,
+                        first: index,
+                        last: index,
+                        rows: 1,
+                    });
             }
             let key = (tx.begin, tx.end, tx.id.0);
             anyhow::ensure!(
@@ -299,10 +320,11 @@ impl LoadedGenerator {
         }
         let mut attributes: Vec<_> = attributes
             .into_iter()
-            .map(|(key, (value_type, example_row))| AttributeSummary {
+            .map(|(key, coverage)| AttributeSummary {
                 key: key.to_owned(),
-                value_type,
-                example_row,
+                value_type: coverage.value_type,
+                example_row: coverage.first,
+                rows: coverage.rows,
             })
             .collect();
         attributes.sort_unstable_by(|a, b| a.key.cmp(&b.key));
@@ -310,6 +332,7 @@ impl LoadedGenerator {
             reservation: None,
             shared_reservation: None,
             attributes,
+            max_duration,
             generator,
             transactions,
             by_id,

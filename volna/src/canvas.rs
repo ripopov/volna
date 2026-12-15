@@ -898,6 +898,7 @@ impl PanelCanvas {
                     .child(filters.clone()),
             );
         }
+        let hover = table.hovered_cell();
         for column in &table.layout.columns {
             if column.rect.right() <= header.left() || column.rect.left() >= header.right() {
                 continue;
@@ -1152,6 +1153,88 @@ impl PanelCanvas {
                                 }),
                         ),
                 );
+            }
+            if let Some(rect) = column.header.filter
+                && let Some(filters) = self.table_filters.clone()
+            {
+                column_header = column_header.child(
+                    div()
+                        .absolute()
+                        .left(px(rect.left() - header_left))
+                        .top(px(rect.top() - column.rect.top()))
+                        .w(px(rect.width()))
+                        .h(px(rect.height()))
+                        .occlude()
+                        .child(
+                            Button::new(("header-filter", source_index))
+                                .with_size(px(rect.height()))
+                                .compact()
+                                .ghost()
+                                .icon(
+                                    gpui_kit::component::Icon::empty()
+                                        .path(volna_core::icons::IconName::ListFilter.path()),
+                                )
+                                .tooltip(format!("Filter {}", table.column_title(source_index)))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    filters
+                                        .update(cx, |row, cx| row.edit(source_index, window, cx));
+                                }),
+                        ),
+                );
+            }
+            if let Some((ordinal, index)) = hover
+                && index == source_index
+                && let Some(filter) = table.cell_filter(ordinal, index)
+            {
+                let height = table.layout.row_height;
+                let top = table.layout.body.top() + table.viewport.y_of(ordinal, height);
+                let right = column.resize.left().min(header.right());
+                if top >= table.layout.body.top()
+                    && top + height <= table.layout.body.bottom()
+                    && right - header.left() >= height
+                {
+                    let owner = self.ws.clone();
+                    edges = edges.child(
+                        div()
+                            .absolute()
+                            .block_mouse_except_scroll()
+                            .bg(t.panel.bg)
+                            .top(px(top - header.top()))
+                            .left(px(right - header.left() - height))
+                            .child(
+                                Button::new(("match-cell", index))
+                                    .with_size(px(height))
+                                    .compact()
+                                    .ghost()
+                                    .icon(
+                                        gpui_kit::component::Icon::empty()
+                                            .path(volna_core::icons::IconName::ListFilter.path()),
+                                    )
+                                    .tooltip(format!(
+                                        "Match this {} value",
+                                        table.column_title(index)
+                                    ))
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        owner.update(cx, |ws, cx| {
+                                            ws.dispatch_if_current(
+                                                generation,
+                                                Command::Table(
+                                                    panel,
+                                                    volna_core::table::TableCommand::SetFilter {
+                                                        source_index: index,
+                                                        filter: Some(filter.clone()),
+                                                    },
+                                                ),
+                                                Some(window),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
+                    );
+                }
             }
             edges = edges.child(column_header);
             if column.resize.right() <= header.left() || column.resize.left() >= header.right() {

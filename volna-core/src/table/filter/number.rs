@@ -1,13 +1,41 @@
 //! Decimal comparisons keep integer and fixed-point trace values exact.
 
+use crate::data::text::Radix;
 use crate::trace::Unit;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Number {
     coefficient: i128,
     exponent: i64,
+}
+
+#[derive(Clone, Copy)]
+enum TimeUnit {
+    Ticks,
+    Seconds(i64),
+}
+
+fn split_unit(input: &str) -> (&str, Option<TimeUnit>) {
+    use TimeUnit::{Seconds, Ticks};
+    let input = input.trim();
+    for (suffix, unit) in [
+        ("ticks", Ticks),
+        ("tick", Ticks),
+        ("fs", Seconds(-15)),
+        ("ps", Seconds(-12)),
+        ("ns", Seconds(-9)),
+        ("us", Seconds(-6)),
+        ("µs", Seconds(-6)),
+        ("ms", Seconds(-3)),
+        ("s", Seconds(0)),
+    ] {
+        if let Some(number) = input.strip_suffix(suffix) {
+            return (number.trim_end(), Some(unit));
+        }
+    }
+    (input, None)
 }
 
 impl Number {
@@ -18,45 +46,45 @@ impl Number {
         }
     }
 
-    fn parse(input: &str, unit: Option<&Unit>) -> Result<Self> {
-        let input = input.trim();
-        ensure!(!input.is_empty(), "Enter a number after the operator");
-        let units = [
-            ("ticks", None),
-            ("tick", None),
-            ("fs", Some(-15)),
-            ("ps", Some(-12)),
-            ("ns", Some(-9)),
-            ("us", Some(-6)),
-            ("µs", Some(-6)),
-            ("ms", Some(-3)),
-            ("s", Some(0)),
-        ];
-        let mut number = input;
+    fn parse(
+        number: &str,
+        suffix: Option<TimeUnit>,
+        unit: Option<&Unit>,
+        radix: Radix,
+    ) -> Result<Self> {
+        ensure!(!number.is_empty(), "Enter a number after the operator");
         let mut exponent = 0i64;
-        for (suffix, scale) in units {
-            if let Some(value) = input.strip_suffix(suffix) {
-                let base =
-                    unit.ok_or_else(|| anyhow::anyhow!("Time units require a time column"))?;
+        if let Some(suffix) = suffix {
+            let base = unit.ok_or_else(|| anyhow::anyhow!("Time units require a time column"))?;
+            if let TimeUnit::Seconds(scale) = suffix {
                 ensure!(
-                    scale.is_none() || base.name.is_none(),
+                    base.name.is_none(),
                     "Recording uses named time units; use raw ticks"
                 );
-                number = value.trim();
-                exponent = scale.map_or(0, |scale| scale - i64::from(base.timescale));
-                break;
+                exponent = scale - i64::from(base.timescale);
             }
         }
-        let (negative, unsigned) = number
-            .strip_prefix('-')
-            .map_or((false, number), |n| (true, n));
-        if let Some(hex) = unsigned
-            .strip_prefix("0x")
-            .or_else(|| unsigned.strip_prefix("0X"))
-        {
-            let value = i128::from_str_radix(hex, 16)?;
-            return Ok(Self::new(if negative { -value } else { value }, exponent));
+        let negative = number.starts_with('-');
+        let unsigned = number.strip_prefix(['-', '+']).unwrap_or(number);
+        let (digits, radix) = match unsigned.as_bytes() {
+            [b'0', b'x' | b'X', ..] => (&unsigned[2..], Radix::Hex),
+            [b'0', b'b' | b'B', ..] => (&unsigned[2..], Radix::Bin),
+            [b'0', b'd' | b'D', ..] => (&unsigned[2..], Radix::Dec),
+            _ => (unsigned, radix),
+        };
+        ensure!(
+            !digits.starts_with(['-', '+']),
+            "Place one sign before the number"
+        );
+        let sign = if negative { "-" } else { "" };
+        if radix != Radix::Dec {
+            let base = if radix == Radix::Hex { 16 } else { 2 };
+            let value = i128::from_str_radix(&format!("{sign}{digits}"), base).map_err(|_| {
+                anyhow::anyhow!("Invalid {} number. Use 0d for decimal.", radix.name())
+            })?;
+            return Ok(Self::new(value, exponent));
         }
+        let number = digits;
         let (number, power) = number
             .split_once(['e', 'E'])
             .map_or(Ok((number, 0)), |(n, p)| {
@@ -70,7 +98,7 @@ impl Number {
             fraction.bytes().all(|b| b.is_ascii_digit()),
             "Invalid decimal fraction"
         );
-        let coefficient = format!("{whole}{fraction}").parse::<i128>()?;
+        let coefficient = format!("{sign}{whole}{fraction}").parse::<i128>()?;
         exponent = exponent
             .checked_sub(i64::try_from(fraction.len())?)
             .ok_or_else(|| anyhow::anyhow!("Exponent is too small"))?;
@@ -123,18 +151,10 @@ impl Number {
     }
 
     fn real(self) -> f64 {
-        if self.coefficient == 0 {
-            0.0
-        } else {
-            self.coefficient as f64
-                * 10f64.powi(
-                    i32::try_from(self.exponent).unwrap_or(if self.exponent < 0 {
-                        i32::MIN
-                    } else {
-                        i32::MAX
-                    }),
-                )
-        }
+        // A separate power and multiplication can round twice, even for 0.3.
+        format!("{}e{}", self.coefficient, self.exponent)
+            .parse()
+            .expect("integer coefficient and decimal exponent")
     }
 }
 
@@ -164,44 +184,51 @@ struct Term {
     operator: Operator,
     number: Number,
     real: f64,
+    ticks: bool,
 }
 impl Term {
-    fn new(operator: Operator, number: Number) -> Self {
+    fn new(operator: Operator, number: Number, ticks: bool) -> Self {
         Self {
             operator,
             number,
             real: number.real(),
+            ticks,
         }
     }
 }
 
 pub(super) struct Expression(Vec<Vec<Term>>);
 impl Expression {
-    pub fn compile(input: &str, unit: Option<&Unit>) -> Result<Self> {
-        let or = regex::Regex::new(r"(?i)\s+OR\s+|\|\|")?;
-        let and = regex::Regex::new(r"(?i)\s+AND\s+|&&")?;
+    #[cfg(test)]
+    fn compile(input: &str, unit: Option<&Unit>) -> Result<Self> {
+        Self::compile_radix(input, unit, Radix::Dec)
+    }
+
+    pub fn compile_radix(input: &str, unit: Option<&Unit>, radix: Radix) -> Result<Self> {
+        use std::sync::LazyLock;
+        static OR: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?i)\s+OR\s+|\|\|").unwrap());
+        static AND: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?i)\s+AND\s+|&&").unwrap());
         let mut groups = Vec::new();
-        for group in or.split(input) {
+        for group in OR.split(input) {
             let mut terms = Vec::new();
-            for term in and.split(group) {
+            for term in AND.split(group) {
                 let term = term.trim();
                 if let Some((low, high)) = term.split_once("..") {
-                    let units = ["ticks", "tick", "fs", "ps", "ns", "us", "µs", "ms", "s"];
-                    let shared_unit = units.iter().find(|&&unit| high.trim().ends_with(unit));
-                    let low = if units.iter().any(|unit| low.trim().ends_with(unit)) {
-                        low.to_owned()
-                    } else if let Some(unit) = shared_unit {
-                        format!("{low} {unit}")
-                    } else {
-                        low.to_owned()
-                    };
-                    let low = Number::parse(&low, unit)?;
-                    let high = Number::parse(high, unit)?;
+                    let (low, low_unit) = split_unit(low);
+                    let (high, high_unit) = split_unit(high);
+                    let ticks = low_unit.is_some() || high_unit.is_some();
+                    let low = Number::parse(low, low_unit.or(high_unit), unit, radix)?;
+                    let high = Number::parse(high, high_unit.or(low_unit), unit, radix)?;
                     ensure!(
                         low.compare(high) != Ordering::Greater,
                         "Range start exceeds its end"
                     );
-                    terms.extend([Term::new(Operator::Ge, low), Term::new(Operator::Le, high)]);
+                    terms.extend([
+                        Term::new(Operator::Ge, low, ticks),
+                        Term::new(Operator::Le, high, ticks),
+                    ]);
                     continue;
                 }
                 let (operator, value) = [
@@ -216,10 +243,12 @@ impl Expression {
                 .into_iter()
                 .find_map(|(prefix, op)| term.strip_prefix(prefix).map(|value| (op, value)))
                 .unwrap_or((Operator::Eq, term));
-                if value.trim().is_empty() {
-                    bail!("Enter a number after the operator");
-                }
-                terms.push(Term::new(operator, Number::parse(value, unit)?));
+                let (value, suffix) = split_unit(value);
+                terms.push(Term::new(
+                    operator,
+                    Number::parse(value, suffix, unit, radix)?,
+                    suffix.is_some(),
+                ));
             }
             groups.push(terms);
         }
@@ -232,6 +261,34 @@ impl Expression {
                 .all(|term| term.operator.matches(value.compare(term.number)))
         })
     }
+    pub fn ticks_only(&self) -> bool {
+        self.0.iter().flatten().all(|term| term.ticks)
+    }
+
+    pub fn matches_clock(
+        &self,
+        hundredths: Option<i128>,
+        ticks: u64,
+        include_missing: bool,
+    ) -> bool {
+        let cycles = hundredths.map(|n| {
+            if n % 100 == 0 {
+                Number::new(n / 100, 0)
+            } else {
+                Number::new(n, -2)
+            }
+        });
+        let ticks = Number::new(i128::from(ticks), 0);
+        self.0.iter().any(|terms| {
+            terms.iter().all(|term| {
+                let value = if term.ticks { Some(ticks) } else { cycles };
+                value.map_or(include_missing, |v| {
+                    term.operator.matches(v.compare(term.number))
+                })
+            })
+        })
+    }
+
     pub fn matches_real(&self, value: f64) -> bool {
         value.is_finite()
             && self.0.iter().any(|terms| {
@@ -247,6 +304,18 @@ impl Expression {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numeric_filters_reject_signs_after_a_base_prefix() {
+        for input in [
+            "-0x-10",
+            "0b+1",
+            "0d-1",
+            "-0x-80000000000000000000000000000000",
+        ] {
+            assert!(Expression::compile(input, None).is_err(), "{input}");
+        }
+    }
+
     #[test]
     fn named_time_units_accept_ticks_without_assuming_seconds() {
         let cycles = Unit {

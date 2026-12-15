@@ -15,6 +15,7 @@ pub fn status_name(status: vtr::Status) -> &'static str {
 
 pub const PREVIEW_BYTES: usize = 256;
 pub const COPY_BYTES: usize = 64 * 1024;
+pub(crate) const NULL_TEXT: &str = "null";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Radix {
@@ -87,7 +88,7 @@ pub fn format_attribute(value: &AttributeValue, limit: usize) -> String {
 pub fn format_attribute_radix(value: &AttributeValue, radix: Radix, limit: usize) -> String {
     let text = match value.resolved() {
         AttributeValue::Shared(_) => unreachable!("resolved value"),
-        AttributeValue::Null => "null".into(),
+        AttributeValue::Null => NULL_TEXT.into(),
         AttributeValue::Bool(v) => v.to_string(),
         AttributeValue::I64(v) => radix.format_i64(*v),
         AttributeValue::U64(v) | AttributeValue::Time(v) | AttributeValue::Pointer(v) => {

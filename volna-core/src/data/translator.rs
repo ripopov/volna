@@ -89,6 +89,19 @@ pub trait Translator: Send + Sync {
     }
     /// Format within a UTF-8 byte budget without materializing an unbounded input.
     fn translate_view(&self, value: &ValueView<'_>, limit: usize) -> Translated;
+    /// Append a native 64-bit table integer without padding its radix digits.
+    fn write_integer(&self, value: u64, output: &mut String) {
+        let bytes = value.to_le_bytes();
+        let view = ValueView::Logic(LogicView::packed_lsb(64, 2, &bytes));
+        let result = self.translate_view(&view, 128);
+        if self.prefix().is_empty() {
+            output.push_str(&result.text);
+        } else {
+            output.push_str(self.prefix());
+            let digits = result.text.trim_start_matches('0');
+            output.push_str(if digits.is_empty() { "0" } else { digits });
+        }
+    }
     /// Format a display label within a character budget; copying uses `translate_view`.
     fn translate_label(&self, value: &ValueView<'_>, width: usize) -> Translated {
         self.translate_view(value, width.saturating_mul(4))
@@ -349,6 +362,9 @@ fn raw_bits(value: &ValueView<'_>, limit: usize) -> Translated {
 
 struct BinaryTranslator;
 impl Translator for BinaryTranslator {
+    fn write_integer(&self, value: u64, output: &mut String) {
+        write!(output, "{value:#b}").expect("String write");
+    }
     fn translate_label(&self, value: &ValueView<'_>, width: usize) -> Translated {
         labels::radix(self, value, width, super::text::Radix::Bin)
     }
@@ -377,6 +393,9 @@ impl Translator for BinaryTranslator {
 
 struct BitmaskTranslator;
 impl Translator for BitmaskTranslator {
+    fn write_integer(&self, value: u64, output: &mut String) {
+        HexTranslator.write_integer(value, output);
+    }
     fn translate_label(&self, value: &ValueView<'_>, width: usize) -> Translated {
         HexTranslator.translate_label(value, width)
     }
@@ -408,6 +427,9 @@ impl Translator for BitmaskTranslator {
 
 struct HexTranslator;
 impl Translator for HexTranslator {
+    fn write_integer(&self, value: u64, output: &mut String) {
+        write!(output, "{value:#x}").expect("String write");
+    }
     fn translate_label(&self, value: &ValueView<'_>, width: usize) -> Translated {
         labels::radix(self, value, width, super::text::Radix::Hex)
     }
@@ -517,6 +539,9 @@ fn decimal_digits(bits: &LogicView<'_>, signed: bool, limit: usize) -> Translate
 
 struct UnsignedTranslator;
 impl Translator for UnsignedTranslator {
+    fn write_integer(&self, value: u64, output: &mut String) {
+        write!(output, "{value}").expect("String write");
+    }
     fn translate_label(&self, value: &ValueView<'_>, width: usize) -> Translated {
         labels::decimal(value, width, false)
     }
@@ -545,6 +570,9 @@ impl Translator for UnsignedTranslator {
 
 struct SignedTranslator;
 impl Translator for SignedTranslator {
+    fn write_integer(&self, value: u64, output: &mut String) {
+        write!(output, "{}", value as i64).expect("String write");
+    }
     fn translate_label(&self, value: &ValueView<'_>, width: usize) -> Translated {
         labels::decimal(value, width, true)
     }

@@ -181,6 +181,7 @@ pub mod web {
         RemoteContinue(String),
         Workspace(WorkspaceMessage),
         Theme(Box<crate::theme::CoreTheme>),
+        StatusbarInset(f32),
         Settings(std::collections::BTreeMap<String, volna_core::settings::Value>),
         Command(volna_core::app::Command),
         DebugState,
@@ -471,6 +472,11 @@ pub mod web {
     }
 
     #[wasm_bindgen]
+    pub fn set_statusbar_inset(width: f32) -> Result<(), JsValue> {
+        enqueue(HostEvent::StatusbarInset(width))
+    }
+
+    #[wasm_bindgen]
     pub fn set_theme(json: &str) -> Result<(), JsValue> {
         let palette = crate::theme::HostPalette::from_json(json)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -674,6 +680,10 @@ pub mod web {
                                     ws.after(None, cx);
                                 }
                                 HostEvent::Theme(theme) => crate::theme::install(*theme, cx),
+                                HostEvent::StatusbarInset(width) => {
+                                    ws.statusbar_inset = width;
+                                    cx.notify();
+                                }
                                 HostEvent::Settings(map) => {
                                     ws.app.set_host_settings(map);
                                     ws.after(None, cx);

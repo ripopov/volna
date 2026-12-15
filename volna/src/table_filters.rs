@@ -21,19 +21,22 @@ use volna_core::{
     },
 };
 
-gpui_kit::actions!(table_filter, [RevertFilter]);
+gpui_kit::actions!(table_filter, [RevertFilter, NextFilter, PreviousFilter]);
 pub(crate) fn init(cx: &mut App) {
-    cx.bind_keys([gpui_kit::KeyBinding::new(
-        "escape",
-        RevertFilter,
-        Some("TableFilterInput > Input"),
-    )]);
+    use gpui_kit::KeyBinding;
+    let context = Some("TableFilterInput > Input");
+    cx.bind_keys([
+        KeyBinding::new("escape", RevertFilter, context),
+        KeyBinding::new("tab", NextFilter, context),
+        KeyBinding::new("shift-tab", PreviousFilter, context),
+    ]);
 }
 
 pub(crate) struct FilterRow {
     ws: WeakEntity<Workspace>,
     panel: PanelId,
     generation: u64,
+    extra: Option<usize>,
     editors: HashMap<usize, Entity<FilterEditor>>,
 }
 impl FilterRow {
@@ -50,9 +53,78 @@ impl FilterRow {
             ws,
             panel,
             generation,
+            extra: None,
             editors: HashMap::new(),
         }
     }
+    fn editor(
+        &mut self,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<FilterEditor> {
+        let row = cx.entity().downgrade();
+        self.editors
+            .entry(column)
+            .or_insert_with(|| {
+                cx.new(|cx| {
+                    FilterEditor::new(
+                        self.ws.clone(),
+                        self.panel,
+                        self.generation,
+                        column,
+                        row,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .clone()
+    }
+
+    pub fn edit(&mut self, column: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ws) = self.ws.upgrade() else { return };
+        let Some(table) = ws
+            .read(cx)
+            .app
+            .panels
+            .get(self.panel)
+            .and_then(|p| p.kind.table())
+        else {
+            return;
+        };
+        if column >= table.columns.len() {
+            return;
+        }
+        let visible = table.columns.is_visible(column);
+        self.extra = (!visible).then_some(column);
+        if visible {
+            ws.update(cx, |ws, cx| {
+                ws.dispatch_if_current(
+                    self.generation,
+                    Command::Table(self.panel, TableCommand::RevealFilter(column)),
+                    Some(window),
+                    cx,
+                );
+            });
+        }
+        let editor = self.editor(column, window, cx);
+        let focus = editor.read(cx).input.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn extra(&self) -> Option<usize> {
+        self.extra
+    }
+    pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.extra = None;
+        cx.notify();
+    }
+    pub fn extra_input(&self) -> Option<gpui_kit::AnyElement> {
+        Some(self.editors.get(&self.extra?)?.clone().into_any_element())
+    }
+
     pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
         self.editors.values().any(|editor| {
             editor
@@ -83,22 +155,7 @@ impl Render for FilterRow {
             .map(|c| (c.source_index, c.rect.left() - left, c.rect.width()))
             .collect();
         for (column, x, width) in columns {
-            let editor = self
-                .editors
-                .entry(column)
-                .or_insert_with(|| {
-                    cx.new(|cx| {
-                        FilterEditor::new(
-                            self.ws.clone(),
-                            self.panel,
-                            self.generation,
-                            column,
-                            window,
-                            cx,
-                        )
-                    })
-                })
-                .clone();
+            let editor = self.editor(column, window, cx);
             row = row.child(
                 div()
                     .id(("filter-cell", column))
@@ -123,6 +180,7 @@ struct FilterEditor {
     panel: PanelId,
     generation: u64,
     column: usize,
+    row: WeakEntity<FilterRow>,
     input: Entity<InputState>,
     draft: ColumnFilter,
     synced: Option<ColumnFilter>,
@@ -135,6 +193,7 @@ impl FilterEditor {
         panel: PanelId,
         generation: u64,
         column: usize,
+        row: WeakEntity<FilterRow>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -145,6 +204,7 @@ impl FilterEditor {
         let subscription = cx.subscribe_in(&input, window, |view, _, event, window, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 view.apply(window, cx);
+                view.close_extra(window, cx);
             }
         });
         Self {
@@ -152,6 +212,7 @@ impl FilterEditor {
             panel,
             generation,
             column,
+            row,
             input,
             draft: ColumnFilter::default(),
             synced: None,
@@ -159,6 +220,42 @@ impl FilterEditor {
             _subscription: subscription,
         }
     }
+    fn close_extra(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.row.upgrade() else {
+            return;
+        };
+        if row.read(cx).extra == Some(self.column) {
+            window.defer(cx, move |_, cx| row.update(cx, FilterRow::dismiss));
+        }
+    }
+
+    fn advance(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply(window, cx);
+        let Some(owner) = self.ws.upgrade() else {
+            return;
+        };
+        let Some(table) = owner
+            .read(cx)
+            .app
+            .panels
+            .get(self.panel)
+            .and_then(|p| p.kind.table())
+        else {
+            return;
+        };
+        let visible: Vec<_> = table.columns.visible_indices().collect();
+        let Some(i) = visible.iter().position(|&i| i == self.column) else {
+            self.close_extra(window, cx);
+            return;
+        };
+        let next = visible[(i + if back { visible.len() - 1 } else { 1 }) % visible.len()];
+        if let Some(row) = self.row.upgrade() {
+            window.defer(cx, move |window, cx| {
+                row.update(cx, |row, cx| row.edit(next, window, cx));
+            });
+        }
+    }
+
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.draft.query = self.input.read(cx).value().to_string();
         let command = TableCommand::SetFilter {
@@ -201,11 +298,13 @@ impl Render for FilterEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut title = String::from("column");
         let mut active = false;
+        let mut supports_raw = false;
         let mut error = None;
         if let Some(owner) = self.ws.upgrade() {
             let ws = owner.read(cx);
             if let Some(table) = ws.app.panels.get(self.panel).and_then(|p| p.kind.table()) {
                 table.column_title(self.column).clone_into(&mut title);
+                supports_raw = table.supports_raw_filter(self.column);
                 error = table
                     .query_error
                     .as_ref()
@@ -230,7 +329,10 @@ impl Render for FilterEditor {
         let mode = self.draft.mode;
         let hint = match mode {
             FilterMode::Expression => {
-                "Enter to apply · > 100 · 100..500 · >= 0x100 AND < 0x200 · time units or raw ticks"
+                "Enter to apply · Numbers use the header format · 10..20 · < 10 · Override with 0x hex, 0b binary, 0d decimal or time units"
+            }
+            FilterMode::RawExact => {
+                "Enter to apply · Complete logic bits or hexadecimal bytes without a prefix"
             }
             FilterMode::Wildcard => {
                 "Enter to apply · * any sequence · ? one character · \\ escapes a wildcard"
@@ -246,7 +348,11 @@ impl Render for FilterEditor {
         let hint = error.clone().unwrap_or_else(|| hint.to_owned());
         let editor = cx.entity().downgrade();
         let mode_button = Button::new("filter-mode")
-            .label(mode.badge())
+            .label(if self.draft.missing == Missing::Only {
+                "∅"
+            } else {
+                mode.badge()
+            })
             .ghost()
             .small()
             .compact()
@@ -260,6 +366,9 @@ impl Render for FilterEditor {
                 };
                 let current = entity.read(cx).draft.clone();
                 for mode in FilterMode::ALL {
+                    if mode == FilterMode::RawExact && !supports_raw {
+                        continue;
+                    }
                     let editor = editor.clone();
                     menu = menu.item(
                         PopupMenuItem::new(mode.label())
@@ -274,19 +383,21 @@ impl Render for FilterEditor {
                             }),
                     );
                 }
-                let case_editor = editor.clone();
-                menu = menu.separator().item(
-                    PopupMenuItem::new("Match case")
-                        .checked(current.case_sensitive)
-                        .on_click(move |_, window, cx| {
-                            if let Some(editor) = case_editor.upgrade() {
-                                editor.update(cx, |view, cx| {
-                                    view.draft.case_sensitive = !view.draft.case_sensitive;
-                                    view.apply(window, cx);
-                                });
-                            }
-                        }),
-                );
+                if !matches!(current.mode, FilterMode::RawExact | FilterMode::Expression) {
+                    let case_editor = editor.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new("Match case")
+                            .checked(current.case_sensitive)
+                            .on_click(move |_, window, cx| {
+                                if let Some(editor) = case_editor.upgrade() {
+                                    editor.update(cx, |view, cx| {
+                                        view.draft.case_sensitive = !view.draft.case_sensitive;
+                                        view.apply(window, cx);
+                                    });
+                                }
+                            }),
+                    );
+                }
                 menu = menu.separator();
                 for (missing, label) in [
                     (Missing::Exclude, "Exclude missing values"),
@@ -313,9 +424,18 @@ impl Render for FilterEditor {
             .id("column-filter-editor")
             .size_full()
             .key_context("TableFilterInput")
+            .on_action(cx.listener(|view, _: &NextFilter, window, cx| {
+                cx.stop_propagation();
+                view.advance(false, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &PreviousFilter, window, cx| {
+                cx.stop_propagation();
+                view.advance(true, window, cx);
+            }))
             .on_action(cx.listener(|view, _: &RevertFilter, window, cx| {
                 cx.stop_propagation();
                 view.revert(window, cx);
+                view.close_extra(window, cx);
             }))
             .child(
                 div()

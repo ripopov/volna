@@ -206,6 +206,7 @@ pub struct AttributeSummary {
     pub key: String,
     pub value_type: AttributeType,
     pub example_row: usize,
+    pub rows: usize,
 }
 
 pub type Attributes = Vec<(String, AttributeValue)>;

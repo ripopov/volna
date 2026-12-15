@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use web_time::Instant;
 
-use super::columns::{CellValue, ColumnSet, TransactionColumn, TransactionColumns};
+use super::columns::{
+    CellValue, ColumnPreview, ColumnRef, ColumnSet, TransactionColumn, TransactionColumns,
+};
 use super::copy::{CopyColumn, CopyRequest};
 use super::format::{self, CellBitmask, FormatChoice, TableFormats};
 use super::layout::{
@@ -55,6 +57,7 @@ pub struct PreparedRow {
     pub identity: RowIdentity,
     pub time: u64,
     pub cells: Vec<PreparedCell>,
+    pub(super) duration: Option<i128>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,6 +123,9 @@ pub enum RowNavigation {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TableCommand {
     ToggleFilters,
+    Search(String),
+    RevealFilter(usize),
+    RegisterColumn(TransactionColumn),
     SetFilter {
         source_index: usize,
         filter: Option<super::filter::ColumnFilter>,
@@ -167,22 +173,11 @@ pub struct ColumnFormatBadge {
     pub inherited: bool,
 }
 
-fn format_clock_duration(timeline: &crate::clock::ClockTimeline, begin: u64, end: u64) -> String {
-    let Some(first) = timeline.cycle_at(begin) else {
-        return "—".into();
-    };
-    let Some(last) = timeline.cycle_at(end) else {
-        return "—".into();
-    };
-    if first.stopped || last.stopped {
-        return "—".into();
-    }
-    let cycles = (last.cycle as f64 + last.fraction) - (first.cycle as f64 + first.fraction);
-    if cycles.fract().abs() < 1e-9 {
-        format!("{cycles:.0}")
-    } else {
-        format!("{cycles:.2}")
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColumnPreset {
+    AwaitingCatalogue,
+    Records,
+    Logs,
 }
 
 pub struct TableModel {
@@ -192,7 +187,10 @@ pub struct TableModel {
     pub widths: crate::history::Journaled<Vec<Option<f32>>>,
     pub formats: crate::history::Journaled<TableFormats>,
     translators: Translators,
-    log: bool,
+    preset: ColumnPreset,
+    label_chars: usize,
+    description: Option<Arc<str>>,
+    search: super::filter::Search,
     pub filters_visible: bool,
     pub filters: Vec<Option<super::filter::ColumnFilter>>,
     filter_unit: crate::trace::Unit,
@@ -208,8 +206,7 @@ pub struct TableModel {
     pub sort_requested: Option<super::sort::Sort>,
     pub query_error: Option<String>,
     query_order: Option<Arc<super::query::Order>>,
-    query_job: Option<(u64, super::query::Job)>,
-    query_revision: u64,
+    query_job: Option<super::query::Job>,
     reveal_column: Option<usize>,
     drag: Option<TableDrag>,
     pointer: Option<Point>,
@@ -228,15 +225,22 @@ impl TableModel {
         budget: MemoryBudget,
         doc: &Document,
     ) -> Self {
-        let log = source.generator_track().is_some_and(|track| {
-            doc.session(track.trace).is_some_and(|session| {
-                session
-                    .tracks()
-                    .iter()
-                    .any(|t| t.id == track.item && t.kind == "LOG")
-            })
+        let track = source.generator_track().and_then(|track| {
+            doc.session(track.trace)?
+                .tracks()
+                .iter()
+                .find(|t| t.id == track.item)
         });
+        let log = track.is_some_and(|t| t.kind == "LOG");
         let mut table = Self::new(source, link, budget, doc.translators.clone());
+        table.description = track
+            .and_then(|t| t.attributes.iter().find(|(k, _)| k == "vtr.description"))
+            .and_then(|(_, v)| match v.resolved() {
+                volna_trace::data::transactions::AttributeValue::Text(s) => {
+                    Some(Arc::from(s.as_str()))
+                }
+                _ => None,
+            });
         let base = doc.time_base();
         table.filter_unit = crate::trace::Unit {
             timescale: base.timescale,
@@ -252,8 +256,8 @@ impl TableModel {
                     .cloned()
                     .map(|timeline| (clock.name.clone(), timeline))
             });
-        table.log = log;
         if log {
+            table.preset = ColumnPreset::Logs;
             let columns = ColumnSet::Transactions(TransactionColumns::logs());
             let count = columns.len();
             table.columns.restore(columns);
@@ -294,7 +298,10 @@ impl TableModel {
             widths: crate::history::Journaled::new(vec![None; count]),
             formats: crate::history::Journaled::new(formats),
             translators,
-            log: false,
+            preset: ColumnPreset::AwaitingCatalogue,
+            label_chars: 0,
+            description: None,
+            search: Default::default(),
             filters_visible: false,
             filters: vec![None; count],
             filter_unit: crate::trace::Unit {
@@ -314,7 +321,6 @@ impl TableModel {
             query_error: None,
             query_order: None,
             query_job: None,
-            query_revision: 0,
             reveal_column: None,
             drag: None,
             pointer: None,
@@ -336,7 +342,9 @@ impl TableModel {
             self.translators.clone(),
         );
         clone.columns = self.columns.clone();
-        clone.log = self.log;
+        clone.preset = self.preset;
+        clone.description.clone_from(&self.description);
+        clone.search.clone_from(&self.search);
         clone.widths = self.widths.clone();
         clone.formats = self.formats.clone();
         clone.sort_requested = self.sort_requested;
@@ -488,8 +496,9 @@ impl TableModel {
             _ => true,
         };
         if clock_changed {
+            let previous = self.filter_clock();
             self.linked_clock = linked_clock;
-            self.invalidate_window();
+            self.time_display_changed(previous);
         }
         if matches!(self.state, TableState::Refused(_)) || !self.attached {
             return;
@@ -550,7 +559,16 @@ impl TableModel {
                             self.reset_query();
                         }
                         let empty = generator.transactions().is_empty();
-                        self.rows = Rows::Generator(generator);
+                        self.set_generator(generator);
+                        if self.preset == ColumnPreset::AwaitingCatalogue {
+                            self.keep_columns();
+                            if self.unlabeled() {
+                                self.columns.restore(ColumnSet::Transactions(
+                                    TransactionColumns::unlabeled(),
+                                ));
+                                self.refresh_search();
+                            }
+                        }
                         self.state = if empty {
                             TableState::Empty
                         } else {
@@ -747,7 +765,8 @@ impl TableModel {
         self.window = PreparedWindow::default();
     }
 
-    fn source_index(&self, ordinal: u64) -> Option<usize> {
+    #[must_use]
+    pub fn source_index(&self, ordinal: u64) -> Option<usize> {
         if ordinal >= self.len() {
             return None;
         }
@@ -772,16 +791,69 @@ impl TableModel {
             && matches!(self.state, TableState::Ready | TableState::Empty)
     }
 
-    fn reset_query(&mut self) {
-        self.query_revision = self.query_revision.wrapping_add(1);
-        self.sort_requested = None;
+    fn invalidate_query(&mut self) {
         self.query_error = None;
-        if let Some((_, job)) = &self.query_job {
+        if let Some(job) = &self.query_job {
             job.cancel();
         }
+    }
+
+    fn reset_query(&mut self) {
+        self.invalidate_query();
+        self.sort_requested = None;
         if let Some(order) = self.query_order.take() {
             super::query::retire(order);
+            self.invalidate_window();
         }
+    }
+
+    fn cancel_query(&mut self) {
+        if let Some(order) = self.query_order.clone()
+            && self.restore_query(&order)
+        {
+            self.invalidate_query();
+            self.invalidate_window();
+            return;
+        }
+        // A removed field or a replaced clock can make the old result impossible to display.
+        self.search = Default::default();
+        self.filters.fill(None);
+        self.reset_query();
+    }
+
+    fn restore_query(&mut self, order: &super::query::Order) -> bool {
+        let columns = order.filters.iter().map(|(column, _)| column);
+        if !columns
+            .chain(&order.search.columns)
+            .all(|column| self.has_query_column(column))
+        {
+            return false;
+        }
+        self.sort_requested = order.sort;
+        self.filters.fill(None);
+        for (column, filter) in &order.filters {
+            self.filters[column.index()] = Some(filter.clone());
+        }
+        if !order.search.columns.is_empty() && order.search.columns != self.search_columns() {
+            let mut shown = vec![false; self.columns.len()];
+            for column in &order.search.columns {
+                shown[column.index()] = true;
+            }
+            self.columns
+                .update(|columns| columns.set_visibility(&shown));
+        }
+        self.search.clone_from(&order.search);
+        if !self.same_query_formats(&order.formats) {
+            let mut formats = self.formats.get().clone();
+            for (i, inherited) in self.changed_query_formats(&order.formats) {
+                formats.columns[i] = order.formats.columns.get(i).cloned().flatten();
+                if inherited {
+                    formats.numbers.clone_from(&order.formats.numbers);
+                }
+            }
+            self.formats.set(formats);
+        }
+        self.filters_applied()
     }
 
     #[must_use]
@@ -790,38 +862,275 @@ impl TableModel {
     }
 
     #[must_use]
-    pub fn applied_filter(&self, column: usize) -> Option<&super::filter::ColumnFilter> {
-        self.query_order.as_ref()?.filters.get(column)?.as_ref()
+    pub fn applied_filter(&self, index: usize) -> Option<&super::filter::ColumnFilter> {
+        let (column, filter) = self
+            .query_order
+            .as_ref()?
+            .filters
+            .iter()
+            .find(|(column, _)| column.index() == index)?;
+        self.has_query_column(column).then_some(filter)
     }
 
     #[must_use]
     pub fn applied_filter_count(&self) -> usize {
-        self.query_order.as_ref().map_or(0, |order| {
-            order.filters.iter().filter(|f| f.is_some()).count()
+        self.query_order
+            .as_ref()
+            .map_or(0, |order| order.filters.len())
+    }
+
+    #[must_use]
+    pub fn source_info(&self) -> Option<String> {
+        let TableSource::Generator(source) = &self.source else {
+            return None;
+        };
+        let mut info = source.path().join(".");
+        if let Some(desc) = &self.description {
+            info.push('\n');
+            info.push_str(desc);
+        }
+        if let Some((name, _)) = &self.linked_clock {
+            info.push_str("\nClock · ");
+            info.push_str(name);
+        }
+        Some(info)
+    }
+
+    pub(super) fn keep_columns(&mut self) {
+        if self.preset == ColumnPreset::AwaitingCatalogue {
+            self.preset = ColumnPreset::Records;
+        }
+    }
+
+    fn set_generator(&mut self, generator: Arc<LoadedGenerator>) {
+        const SAMPLE_ROWS: usize = 64;
+        const MAX_LABEL_CHARS: usize = 60;
+        // Sample source order once so scrolling and filtering never move the column edges.
+        let rows = generator.transactions();
+        let mut lengths: Vec<_> = rows
+            .iter()
+            .step_by(rows.len().div_ceil(SAMPLE_ROWS).max(1))
+            .filter_map(
+                |row| match TransactionColumn::Label.attribute(row)?.resolved() {
+                    volna_trace::data::transactions::AttributeValue::Text(text) => {
+                        Some(text.chars().take(MAX_LABEL_CHARS).count())
+                    }
+                    _ => None,
+                },
+            )
+            .collect();
+        lengths.sort_unstable();
+        let percentile = (lengths.len() * 95).div_ceil(100);
+        self.label_chars = lengths
+            .get(percentile.saturating_sub(1))
+            .copied()
+            .unwrap_or_default();
+        self.rows = Rows::Generator(generator);
+    }
+
+    fn unlabeled(&self) -> bool {
+        self.preset != ColumnPreset::Logs
+            && self.loaded_generator().is_some_and(|g| {
+                g.attribute_catalogue()
+                    .binary_search_by_key(&"vtr.label", |a| a.key.as_str())
+                    .is_err()
+            })
+    }
+
+    #[must_use]
+    pub fn search(&self) -> &str {
+        &self.search.text
+    }
+
+    fn filter_column(&self, index: usize) -> super::filter::Column {
+        use super::filter::Column;
+        if let Some(column) = self.transaction_column(index) {
+            Column::Transaction(column.clone(), index)
+        } else if index == 0 {
+            Column::Time
+        } else {
+            Column::Signal {
+                index: index - 1,
+                name: self.column_title(index).to_owned(),
+            }
+        }
+    }
+
+    fn has_query_column(&self, column: &super::filter::Column) -> bool {
+        use super::filter::Column;
+        // Reset and undo can reuse a transaction column's index for another field.
+        match column {
+            Column::Transaction(field, i) => self.transaction_column(*i) == Some(field),
+            Column::Signal { .. } | Column::Time => column.index() < self.columns.len(),
+        }
+    }
+
+    pub(super) fn set_search(&mut self, text: String) {
+        self.search = super::filter::Search {
+            text,
+            columns: Vec::new(),
+        };
+        if !self.search.text.is_empty() {
+            self.search.columns = self.search_columns();
+        }
+    }
+
+    fn search_columns(&self) -> Vec<super::filter::Column> {
+        (0..self.columns.len())
+            .filter(|&i| self.columns.is_visible(i))
+            .map(|i| self.filter_column(i))
+            .collect()
+    }
+
+    fn refresh_search(&mut self) {
+        if self.search.text.is_empty() {
+            return;
+        }
+        let columns = self.search_columns();
+        if self.search.columns != columns {
+            self.search.columns = columns;
+            self.query_changed();
+        }
+    }
+
+    fn filtering(&self) -> bool {
+        !self.search.text.is_empty() || self.active_filter_count() != 0
+    }
+
+    fn filter_clock(&self) -> Option<super::filter::ClockColumns> {
+        let (_, timeline) = self.linked_clock.as_ref()?;
+        let uses_clock = |column| {
+            let i = TransactionColumn::ALL
+                .iter()
+                .position(|c| *c == column)
+                .expect("time column");
+            self.query_uses_format(i) && self.time_column_uses_clock(i)
+        };
+        let begin = uses_clock(TransactionColumn::Begin);
+        let duration = uses_clock(TransactionColumn::Duration);
+        let end = uses_clock(TransactionColumn::End);
+        (begin || duration || end).then(|| super::filter::ClockColumns {
+            timeline: timeline.clone(),
+            begin,
+            duration,
+            end,
         })
+    }
+
+    fn time_display_changed(&mut self, previous: Option<super::filter::ClockColumns>) {
+        if self.filter_clock() != previous {
+            self.query_changed();
+        }
+        self.invalidate_window();
+    }
+
+    fn query_uses_format(&self, index: usize) -> bool {
+        use super::filter::{FilterMode, Missing};
+        if !self.search.text.is_empty() && self.columns.is_visible(index) {
+            return true;
+        }
+        self.filters
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(|filter| {
+                filter.mode != FilterMode::RawExact
+                    && (filter.missing != Missing::Only || self.is_time_column(index))
+            })
+    }
+
+    fn changed_query_formats<'a>(
+        &'a self,
+        other: &'a TableFormats,
+    ) -> impl Iterator<Item = (usize, bool)> + 'a {
+        self.formats
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, current)| {
+                if !self.query_uses_format(i) {
+                    return None;
+                }
+                let previous = other.columns.get(i).and_then(Option::as_ref);
+                let shape = match (&self.rows, self.transaction_column(i)) {
+                    (Rows::Generator(g), Some(field)) => field.filter_shape(g).0,
+                    _ => self.column_shape(i),
+                };
+                if matches!(shape, Some(volna_trace::data::SignalShape::Vector { .. })) {
+                    (current.as_ref().unwrap_or(&self.formats.numbers)
+                        != previous.unwrap_or(&other.numbers))
+                    .then_some((i, previous.is_none()))
+                } else {
+                    (current.as_ref() != previous).then_some((i, false))
+                }
+            })
+    }
+
+    fn same_query_formats(&self, other: &TableFormats) -> bool {
+        self.formats.get() == other
+            || !self.filtering()
+            || self.changed_query_formats(other).next().is_none()
+    }
+
+    fn formats_changing(&mut self, next: &TableFormats) {
+        if !self.same_query_formats(next) {
+            self.invalidate_query();
+        }
+        self.invalidate_window();
+    }
+
+    fn edit_formats(&mut self, edit: impl FnOnce(&mut TableFormats)) -> bool {
+        let mut next = self.formats.get().clone();
+        edit(&mut next);
+        if self.formats.get() == &next {
+            return false;
+        }
+        self.formats_changing(&next);
+        self.formats.set(next)
     }
 
     fn filters_applied(&self) -> bool {
         self.query_order.as_ref().map_or_else(
-            || self.active_filter_count() == 0,
+            || !self.filtering(),
             |o| {
-                super::filter::same_filters(&o.filters, &self.filters)
-                    && (self.active_filter_count() == 0 || o.unit == self.filter_unit)
+                o.search == self.search
+                    && o.filters.len() == self.active_filter_count()
+                    && o.filters.iter().all(|(column, filter)| {
+                        self.has_query_column(column)
+                            && self.filters[column.index()].as_ref() == Some(filter)
+                    })
+                    && o.clock == self.filter_clock()
+                    && self.same_query_formats(&o.formats)
+                    && (o.filters.is_empty() || o.unit == self.filter_unit)
             },
         )
     }
 
     fn query_changed(&mut self) {
-        self.query_revision = self.query_revision.wrapping_add(1);
-        self.query_error = None;
-        if let Some((_, job)) = &self.query_job {
-            job.cancel();
+        if self.sort_requested.is_none() && !self.filtering() {
+            self.reset_query();
+        } else {
+            self.invalidate_query();
         }
-        if self.sort_requested.is_none() && self.active_filter_count() == 0 {
-            if let Some(order) = self.query_order.take() {
-                super::query::retire(order);
-            }
-            self.invalidate_window();
+    }
+
+    #[must_use]
+    pub fn supports_raw_filter(&self, column: usize) -> bool {
+        use volna_trace::data::SignalShape;
+        match self.transaction_column(column) {
+            Some(field) => self.loaded_generator().is_some_and(|g| {
+                matches!(
+                    field.filter_type(g),
+                    AttributeType::Logic
+                        | AttributeType::Bytes
+                        | AttributeType::Map
+                        | AttributeType::List
+                        | AttributeType::Mixed
+                )
+            }),
+            None => matches!(
+                self.column_shape(column),
+                Some(SignalShape::Vector { .. } | SignalShape::Bit | SignalShape::Text)
+            ),
         }
     }
 
@@ -835,22 +1144,22 @@ impl TableModel {
                 | TransactionColumn::Duration
                 | TransactionColumn::Id,
             ) => FilterMode::Expression,
-            Some(TransactionColumn::Attribute(key))
-                if self.loaded_generator().is_some_and(|g| {
-                    g.attribute_catalogue().iter().any(|a| {
-                        &a.key == key
-                            && matches!(
-                                a.value_type,
-                                AttributeType::I64
-                                    | AttributeType::U64
-                                    | AttributeType::F64
-                                    | AttributeType::Pointer
-                                    | AttributeType::Fixed
-                                    | AttributeType::UFixed
-                                    | AttributeType::Time
-                            )
-                    })
-                }) =>
+            Some(field @ (TransactionColumn::Attribute(_) | TransactionColumn::Member { .. }))
+                if self
+                    .loaded_generator()
+                    .and_then(|g| field.example(g))
+                    .is_some_and(|value| {
+                        matches!(
+                            AttributeType::of(value),
+                            AttributeType::I64
+                                | AttributeType::U64
+                                | AttributeType::F64
+                                | AttributeType::Pointer
+                                | AttributeType::Fixed
+                                | AttributeType::UFixed
+                                | AttributeType::Time
+                        )
+                    }) =>
             {
                 FilterMode::Expression
             }
@@ -869,7 +1178,7 @@ impl TableModel {
         let clearing = self
             .sort_requested
             .is_some_and(|sort| sort.column == column && sort.descending);
-        let filtered = self.active_filter_count() != 0;
+        let filtered = self.filtering();
         if clearing && !filtered {
             return true;
         }
@@ -921,14 +1230,14 @@ impl TableModel {
 
     fn poll_query(&mut self) -> bool {
         let mut changed = false;
-        if let Some((revision, result)) = self
+        if let Some((cancelled, result)) = self
             .query_job
             .as_mut()
-            .and_then(|(r, job)| job.poll().map(|result| (*r, result)))
+            .and_then(|job| job.poll().map(|result| (job.cancelled(), result)))
         {
             self.query_job = None;
             changed = true;
-            if revision == self.query_revision {
+            if !cancelled {
                 match result {
                     Ok(order) => {
                         if let Some(old) = self.query_order.replace(Arc::new(order)) {
@@ -970,36 +1279,25 @@ impl TableModel {
                 },
                 Rows::None => return changed,
             };
-            let columns = self
+            let filters = self
                 .filters
                 .iter()
                 .enumerate()
-                .filter_map(|(i, f)| {
-                    let column = match &self.source {
-                        TableSource::Generator(_) => {
-                            super::filter::Column::Transaction(self.transaction_column(i)?.clone())
-                        }
-                        TableSource::Signals(_) | TableSource::Statistics(_) if i == 0 => {
-                            super::filter::Column::Time
-                        }
-                        TableSource::Signals(_) | TableSource::Statistics(_) => {
-                            super::filter::Column::Signal {
-                                index: i - 1,
-                                name: self.column_title(i).to_owned(),
-                            }
-                        }
-                    };
-                    Some((column, f.as_ref()?.clone()))
-                })
+                .filter_map(|(i, f)| f.clone().map(|filter| (self.filter_column(i), filter)))
                 .collect();
             let query = super::query::Query {
                 sort,
-                filters: self.filters.clone(),
-                columns,
+                filters,
+                search: self.search.clone(),
                 unit: self.filter_unit.clone(),
+                display: super::filter::QueryFormat {
+                    formats: self.formats.get().clone(),
+                    translators: self.translators.clone(),
+                    clock: self.filter_clock(),
+                },
             };
             match super::query::Job::start(source, self.source_len(), query, self.budget.clone()) {
-                Ok(job) => self.query_job = Some((self.query_revision, job)),
+                Ok(job) => self.query_job = Some(job),
                 Err(error) => self.query_error = Some(format!("{error:#}")),
             }
             changed = true;
@@ -1054,7 +1352,7 @@ impl TableModel {
                 if self
                     .query_order
                     .as_ref()
-                    .is_some_and(|o| o.filters.iter().any(Option::is_some)) =>
+                    .is_some_and(|o| !o.search.text.is_empty() || !o.filters.is_empty()) =>
             {
                 format!("{} of {} rows", self.len(), self.source_len())
             }
@@ -1267,6 +1565,35 @@ impl TableModel {
         now: Instant,
     ) -> bool {
         match command {
+            TableCommand::Search(text) => {
+                if text.len() > super::filter::MAX_QUERY_BYTES {
+                    self.query_error = Some(format!(
+                        "Search exceeds {} bytes",
+                        super::filter::MAX_QUERY_BYTES
+                    ));
+                    return true;
+                }
+                if text == self.search.text && self.query_error.is_none() {
+                    return false;
+                }
+                self.set_search(text);
+                self.query_changed();
+                true
+            }
+            TableCommand::RevealFilter(index) => {
+                if !self.columns.is_visible(index) {
+                    return false;
+                }
+                self.filters_visible = true;
+                self.reveal_column = Some(index);
+                true
+            }
+            TableCommand::RegisterColumn(column) => self.edit_columns(|set| {
+                let ColumnSet::Transactions(cols) = set else {
+                    return false;
+                };
+                cols.register(column)
+            }),
             TableCommand::ToggleFilters => {
                 self.filters_visible = !self.filters_visible;
                 true
@@ -1312,11 +1639,7 @@ impl TableModel {
                 {
                     return false;
                 }
-                let changed = self.formats.update(|f| f.numbers = translator);
-                if changed {
-                    self.invalidate_window();
-                }
-                changed
+                self.edit_formats(|f| f.numbers = translator)
             }
             TableCommand::ColumnFormat {
                 source_index,
@@ -1328,13 +1651,7 @@ impl TableModel {
                 if !menu.iter().any(|c| c.translator == translator) {
                     return false;
                 }
-                let changed = self
-                    .formats
-                    .update(|f| f.columns[source_index] = translator);
-                if changed {
-                    self.invalidate_window();
-                }
-                changed
+                self.edit_formats(|f| f.columns[source_index] = translator)
             }
             TableCommand::Scroll(pixels) => {
                 self.viewport
@@ -1409,8 +1726,10 @@ impl TableModel {
             }
             TableCommand::ToggleTransactionColumn(column) => {
                 let column = column.canonical();
-                let showing = matches!(column, TransactionColumn::Attribute(_))
-                    && !self.columns.transaction_visible(column.clone());
+                let showing = matches!(
+                    column,
+                    TransactionColumn::Attribute(_) | TransactionColumn::Member { .. }
+                ) && !self.columns.transaction_visible(column.clone());
                 let changed =
                     self.edit_columns(|columns| columns.toggle_transaction(column.clone()));
                 if showing
@@ -1436,10 +1755,13 @@ impl TableModel {
                 width,
             } => self.resize_column(source_index, width),
             TableCommand::ResetColumns => {
-                let log = self.log;
+                let log = self.preset == ColumnPreset::Logs;
+                let unlabeled = self.unlabeled();
                 let columns = self.edit_columns(|columns| {
                     if log {
                         *columns = ColumnSet::Transactions(TransactionColumns::logs());
+                    } else if unlabeled {
+                        *columns = ColumnSet::Transactions(TransactionColumns::unlabeled());
                     } else {
                         columns.reset();
                     }
@@ -1458,17 +1780,7 @@ impl TableModel {
             }
             TableCommand::Cancel => {
                 if self.querying() {
-                    self.sort_requested = self.applied_sort();
-                    self.filters = self
-                        .query_order
-                        .as_ref()
-                        .map_or_else(|| vec![None; self.filters.len()], |o| o.filters.clone());
-                    self.filters.resize(self.columns.len(), None);
-                    self.query_revision = self.query_revision.wrapping_add(1);
-                    if let Some((_, job)) = &self.query_job {
-                        job.cancel();
-                    }
-                    self.query_error = None;
+                    self.cancel_query();
                     return true;
                 }
                 self.detach(doc);
@@ -1529,21 +1841,7 @@ impl TableModel {
                 .checked_sub(1)
                 .and_then(|i| histories.get(i))
                 .map(|h| h.shape()),
-            Rows::Generator(generator) => match self.transaction_column(column)? {
-                TransactionColumn::Id => Some(volna_trace::data::SignalShape::Vector { width: 64 }),
-                TransactionColumn::Attribute(key) => {
-                    let entry = generator
-                        .attribute_catalogue()
-                        .iter()
-                        .find(|a| &a.key == key)?;
-                    if entry.value_type == AttributeType::Mixed {
-                        return None;
-                    }
-                    let tx = generator.transactions().get(entry.example_row)?;
-                    format::attribute_shape(&tx.attributes.iter().find(|a| &a.key == key)?.value)
-                }
-                _ => None,
-            },
+            Rows::Generator(generator) => self.transaction_column(column)?.shape(generator),
             Rows::None => None,
         }
     }
@@ -1574,6 +1872,14 @@ impl TableModel {
         })
     }
 
+    pub(super) fn valid_column_format(&self, index: usize, id: &str) -> bool {
+        if self.is_time_column(index) {
+            id == TIME_FORMAT_RAW
+        } else {
+            self.translators.get(id).is_some()
+        }
+    }
+
     fn is_time_column(&self, column: usize) -> bool {
         matches!(
             self.transaction_column(column),
@@ -1594,49 +1900,32 @@ impl TableModel {
             .unwrap_or_else(|| crate::wave::timeline::unit_label(self.filter_unit.timescale))
     }
 
-    fn format_tx_time_cell(
+    fn time_readout(
         &self,
         column: &TransactionColumn,
         tx: &Transaction,
         uses_clock: bool,
-    ) -> String {
-        if matches!(column, TransactionColumn::End | TransactionColumn::Duration)
-            && tx.status == vtr::Status::Open
-        {
-            return "—".into();
-        }
+    ) -> Option<(String, i128)> {
         if uses_clock && let Some((_, timeline)) = &self.linked_clock {
-            match column {
-                TransactionColumn::Begin => timeline.cycle_at(tx.begin).map_or_else(
-                    || "—".into(),
-                    |at| {
-                        crate::clock::format_position(
-                            &crate::clock::ClockView::default(),
-                            timeline,
-                            &at,
-                        )
-                    },
-                ),
-                TransactionColumn::End => timeline.cycle_at(tx.end).map_or_else(
-                    || "—".into(),
-                    |at| {
-                        crate::clock::format_position(
-                            &crate::clock::ClockView::default(),
-                            timeline,
-                            &at,
-                        )
-                    },
-                ),
-                TransactionColumn::Duration => format_clock_duration(timeline, tx.begin, tx.end),
-                _ => String::new(),
-            }
+            let value = column.clock_value(tx, timeline)?;
+            return Some((value.to_string(), value.hundredths()));
+        }
+        match column.value(tx) {
+            CellValue::Time(ticks) => Some((ticks.to_string(), i128::from(ticks))),
+            _ => None,
+        }
+    }
+
+    pub(super) fn duration_scale(&self, index: usize) -> Option<(i128, u32)> {
+        if self.transaction_column(index)? != &TransactionColumn::Duration {
+            return None;
+        }
+        let ticks = self.loaded_generator()?.max_duration.max(1);
+        if self.time_column_uses_clock(index) {
+            let cycles = self.linked_clock.as_ref()?.1.cycle_bound(ticks).max(1);
+            Some((i128::from(cycles) * 100, cycles.ilog10() + 4))
         } else {
-            match column {
-                TransactionColumn::Begin => tx.begin.to_string(),
-                TransactionColumn::End => tx.end.to_string(),
-                TransactionColumn::Duration => tx.end.saturating_sub(tx.begin).to_string(),
-                _ => String::new(),
-            }
+            Some((i128::from(ticks), ticks.ilog10() + 1))
         }
     }
 
@@ -1684,23 +1973,22 @@ impl TableModel {
                     .and_then(|i| generator.transactions().get(i)),
                 _ => None,
             };
-            let clock_preview = example_tx
-                .map(|tx| self.format_tx_time_cell(tx_col, tx, true))
-                .unwrap_or_default();
-            let time_preview = example_tx
-                .map(|tx| self.format_tx_time_cell(tx_col, tx, false))
-                .unwrap_or_default();
+            let preview = |clock| {
+                example_tx
+                    .and_then(|tx| self.time_readout(tx_col, tx, clock))
+                    .map_or_else(|| "—".into(), |(text, _)| text)
+            };
             return Some(vec![
                 FormatChoice {
                     translator: None,
                     label: format!("Clock cycles · {clock_name}"),
-                    preview: clock_preview,
+                    preview: preview(true),
                     checked: uses_clock,
                 },
                 FormatChoice {
                     translator: Some(TIME_FORMAT_RAW.into()),
                     label: format!("Timestamp ({unit})"),
-                    preview: time_preview,
+                    preview: preview(false),
                     checked: !uses_clock,
                 },
             ]);
@@ -1718,24 +2006,17 @@ impl TableModel {
         for translator in self.column_translators(column) {
             let preview = match &self.rows {
                 Rows::Generator(generator) => {
-                    let example = match self.transaction_column(column) {
-                        Some(TransactionColumn::Attribute(key)) => generator
-                            .attribute_catalogue()
-                            .iter()
-                            .find(|a| &a.key == key)
-                            .map(|a| a.example_row),
-                        _ => self
-                            .active_ordinal()
-                            .and_then(|i| self.source_index(i))
-                            .or(Some(0)),
-                    };
-                    example
+                    let field = self.transaction_column(column).expect("transaction column");
+                    let selected = self.active_ordinal().and_then(|i| self.source_index(i));
+                    let example = field
+                        .summary(generator)
+                        .map_or(0, |entry| entry.example_row);
+                    selected
                         .and_then(|i| generator.transactions().get(i))
+                        .filter(|tx| !matches!(field.value(tx), CellValue::Missing))
+                        .or_else(|| generator.transactions().get(example))
                         .map(|tx| {
-                            let value = self
-                                .transaction_column(column)
-                                .expect("transaction column")
-                                .value(tx);
+                            let value = field.value(tx);
                             self.formats.preview_cell(
                                 &self.translators,
                                 value,
@@ -1777,6 +2058,8 @@ impl TableModel {
         if !f(&mut columns) || !self.columns.set(columns) {
             return false;
         }
+        self.keep_columns();
+        self.refresh_search();
         let count = self.columns.len();
         self.widths.update(|widths| widths.resize(count, None));
         self.formats.update(|f| f.columns.resize(count, None));
@@ -1844,12 +2127,8 @@ impl TableModel {
         }
         let has_format = self.column_format_badge(source_index).is_some();
         let header_title = self.column_header_title(source_index);
-        let mut width = measure.text_width(&header_title, FontRole::Mono, theme.mono_size)
-            + if has_format {
-                32.0 + ColumnHeader::FORMAT_WIDTH
-            } else {
-                24.0
-            } * theme.zoom;
+        let title_width = measure.text_width(&header_title, FontRole::Mono, theme.mono_size);
+        let mut width: f32 = 0.0;
         let end = self
             .viewport
             .top
@@ -1879,6 +2158,7 @@ impl TableModel {
         }
         Some(
             (width / theme.zoom + 16.0)
+                .max(ColumnHeader::width_for_title(title_width / theme.zoom))
                 .clamp(ColumnHeader::minimum_width(has_format), MAX_COLUMN_WIDTH),
         )
     }
@@ -1919,6 +2199,7 @@ impl TableModel {
 
     pub(crate) fn swap_columns(&mut self, columns: ColumnSet) -> ColumnSet {
         let old = self.columns.swap(columns);
+        self.refresh_search();
         let previous = self.filters.clone();
         self.filters = (0..self.columns.len())
             .map(|i| {
@@ -2011,6 +2292,8 @@ impl TableModel {
         let hovered = (
             self.vertical_scrollbar_hovered(),
             self.horizontal_scrollbar_hovered(),
+            self.hovered_cell(),
+            self.hovered_header(),
         );
         match event {
             PointerEvent::Down { position, .. }
@@ -2024,6 +2307,8 @@ impl TableModel {
             != (
                 self.vertical_scrollbar_hovered(),
                 self.horizontal_scrollbar_hovered(),
+                self.hovered_cell(),
+                self.hovered_header(),
             );
         if let PointerEvent::Down {
             position,
@@ -2135,7 +2420,8 @@ impl TableModel {
             PointerEvent::Up | PointerEvent::Leave if self.drag.take().is_some() => true,
             _ => false,
         };
-        handled || hover_changed
+        handled
+            || (hover_changed && matches!(event, PointerEvent::Move { .. } | PointerEvent::Leave))
     }
 
     pub(super) fn vertical_scrollbar_hovered(&self) -> bool {
@@ -2203,7 +2489,7 @@ impl TableModel {
             .max(64.0 * zoom)
             .ceil();
         let bar = 12.0 * zoom;
-        let status_height = row_height;
+
         let header = Rect::from_xywh(
             bounds.left() + gutter_width,
             bounds.top(),
@@ -2220,43 +2506,39 @@ impl TableModel {
             header.left(),
             filter_row.bottom(),
             header.width(),
-            (bounds.height() - header_height - filter_height - status_height - bar).max(0.0),
+            (bounds.height() - header_height - filter_height - bar).max(0.0),
         );
         let gutter = Rect::from_xywh(bounds.left(), body.top(), gutter_width, body.height());
         let vertical_bar = Rect::from_xywh(body.right(), body.top(), bar, body.height());
         let horizontal_bar = Rect::from_xywh(body.left(), body.bottom(), body.width(), bar);
-        let status = Rect::from_xywh(
-            bounds.left(),
-            horizontal_bar.bottom(),
-            bounds.width(),
-            status_height,
-        );
-        let mut widths = self.visible_column_widths();
-        for (index, width) in &mut widths {
-            *width = width.max(ColumnHeader::minimum_width(
-                self.column_format_badge(*index).is_some(),
-            ));
+        let mut widths = self.visible_column_widths(digit_width / zoom);
+        let mut spare =
+            (body.width() / zoom - widths.iter().map(|(_, width)| width).sum::<f32>()).max(0.0);
+        if let Some((_, width)) = widths.iter_mut().find(|(i, _)| {
+            self.widths[*i].is_none()
+                && self.transaction_column(*i) == Some(&TransactionColumn::Label)
+        }) {
+            let preferred =
+                (self.label_chars as f32 * digit_width / zoom + 2.0 * CELL_PADDING).ceil();
+            let extra = (preferred - *width).clamp(0.0, spare);
+            *width += extra;
+            spare -= extra;
         }
-        let fixed_width = widths.iter().map(|(_, width)| width * zoom).sum::<f32>();
-        let fill_column = widths
+        let fill = widths
             .iter()
-            .position(|(index, _)| {
-                self.log
-                    && matches!(self.transaction_column(*index), Some(TransactionColumn::Attribute(key)) if key == "log.message")
-                    && self.widths[*index].is_none()
+            .position(|(i, _)| {
+                self.widths[*i].is_none()
+                    && self.preset == ColumnPreset::Logs
+                    && matches!(self.transaction_column(*i), Some(TransactionColumn::Attribute(key)) if key == "log.message")
             })
             .or_else(|| {
-                widths.iter().position(|(index, _)| {
-                    self.transaction_column(*index) == Some(&TransactionColumn::Attributes)
-                        && self.widths[*index].is_none()
+                widths.iter().position(|(i, _)| {
+                    self.widths[*i].is_none()
+                        && self.transaction_column(*i) == Some(&TransactionColumn::Attributes)
                 })
             });
-        if let Some(column) = fill_column {
-            let (_, width) = &mut widths[column];
-            let other_width = fixed_width - *width * zoom;
-            *width = width
-                .max((body.width() - other_width) / zoom)
-                .min(MAX_COLUMN_WIDTH);
+        if let Some(index) = fill {
+            widths[index].1 = (widths[index].1 + spare).min(MAX_COLUMN_WIDTH);
         }
         let content_width = widths.iter().map(|(_, width)| *width * zoom).sum::<f32>();
         if let Some(target) = self.reveal_column.take() {
@@ -2302,6 +2584,10 @@ impl TableModel {
                     header: ColumnHeader::new(
                         rect,
                         self.column_format_badge(source_index).is_some(),
+                        self.filters[source_index].is_some()
+                            || self
+                                .pointer
+                                .is_some_and(|p| header.contains(p) && rect.contains(p)),
                         zoom,
                     ),
                     preview_bytes: ((width / (theme.mono_size * 0.5).max(1.0)).ceil() as usize * 4)
@@ -2360,7 +2646,6 @@ impl TableModel {
             vertical_thumb,
             horizontal_bar,
             horizontal_thumb,
-            status,
             columns,
             row_height,
             horizontal: self.horizontal,
@@ -2380,7 +2665,7 @@ impl TableModel {
         &self.layout
     }
 
-    fn visible_column_widths(&self) -> Vec<(usize, f32)> {
+    fn visible_column_widths(&self, char_width: f32) -> Vec<(usize, f32)> {
         self.columns
             .get()
             .visible_indices()
@@ -2388,21 +2673,29 @@ impl TableModel {
                 let width =
                     self.widths[index].unwrap_or_else(|| match self.transaction_column(index) {
                         Some(TransactionColumn::Attribute(key))
-                            if self.log && key == "log.message" =>
+                            if self.preset == ColumnPreset::Logs && key == "log.message" =>
                         {
                             480.0
                         }
                         Some(column) => {
                             let mut width = column.width();
-                            if self.is_time_column(index) {
-                                width += 24.0;
+                            if self.is_time_column(index)
+                                || matches!(
+                                    column,
+                                    TransactionColumn::Id | TransactionColumn::Status
+                                )
+                            {
+                                let title = self.column_header_title(index);
+                                let text = title.chars().take(20).count() as f32 * char_width;
+                                width = width.max(ColumnHeader::width_for_title(text));
                             }
                             width
                         }
                         None if index == 0 => 130.0,
                         None => 180.0,
                     });
-                (index, width)
+                let min = ColumnHeader::minimum_width(self.column_format_badge(index).is_some());
+                (index, width.max(min))
             })
             .collect()
     }
@@ -2428,11 +2721,15 @@ impl TableModel {
             TableSource::Generator(_) => {
                 self.transaction_column(source_index)
                     .map_or("", |c| match c {
-                        TransactionColumn::Begin if self.log => "Time",
-                        TransactionColumn::Attribute(key) if self.log && key == "log.severity" => {
+                        TransactionColumn::Begin if self.preset == ColumnPreset::Logs => "Time",
+                        TransactionColumn::Attribute(key)
+                            if self.preset == ColumnPreset::Logs && key == "log.severity" =>
+                        {
                             "Severity"
                         }
-                        TransactionColumn::Attribute(key) if self.log && key == "log.message" => {
+                        TransactionColumn::Attribute(key)
+                            if self.preset == ColumnPreset::Logs && key == "log.message" =>
+                        {
                             "Message"
                         }
                         _ => c.title(),
@@ -2498,6 +2795,7 @@ impl TableModel {
         match &self.rows {
             Rows::Generator(generator) => {
                 let tx = generator.transactions().get(index)?;
+                let mut duration = None;
                 let cells = self
                     .layout
                     .columns
@@ -2506,22 +2804,25 @@ impl TableModel {
                         let tx_col = self
                             .transaction_column(column.source_index)
                             .expect("transaction column");
-                        let value = tx_col.value(tx);
                         if self.is_time_column(column.source_index) {
-                            let text = self.format_tx_time_cell(
+                            let readout = self.time_readout(
                                 tx_col,
                                 tx,
                                 self.time_column_uses_clock(column.source_index),
                             );
-                            let missing = matches!(value, CellValue::Missing) || text == "—";
+                            if *tx_col == TransactionColumn::Duration {
+                                duration = readout.as_ref().map(|(_, value)| *value);
+                            }
+                            let missing = readout.is_none();
                             PreparedCell {
-                                text,
+                                text: readout.map_or_else(|| "—".into(), |(text, _)| text),
                                 bitmask: None,
                                 changed: false,
                                 missing,
                                 status: None,
                             }
                         } else {
+                            let value = tx_col.value(tx);
                             let formatted = self.formats.prepare_cell(
                                 &self.translators,
                                 value,
@@ -2543,6 +2844,7 @@ impl TableModel {
                     ordinal,
                     identity: RowIdentity::Transaction(tx.id),
                     time: tx.begin,
+                    duration,
                     cells,
                 })
             }
@@ -2599,6 +2901,7 @@ impl TableModel {
                     ordinal,
                     identity: RowIdentity::SignalTime(row_time),
                     time: row_time,
+                    duration: None,
                     cells,
                 })
             }
@@ -2606,11 +2909,138 @@ impl TableModel {
         }
     }
 
-    fn cell_text(&self, ordinal: u64, source_index: usize, limit: usize) -> Option<String> {
+    #[must_use]
+    pub fn cell_filter(&self, ordinal: u64, index: usize) -> Option<super::filter::ColumnFilter> {
+        use super::filter::ColumnFilter;
         match &self.rows {
             Rows::Generator(generator) => {
                 let tx = generator.transactions().get(self.source_index(ordinal)?)?;
-                Some(self.transaction_cell(tx, source_index, limit, None).text)
+                let column = self.transaction_column(index)?;
+                if self.time_column_uses_clock(index)
+                    && let Some((_, clock)) = &self.linked_clock
+                {
+                    return Some(
+                        column
+                            .clock_value(tx, clock)
+                            .map_or_else(ColumnFilter::missing_only, |v| {
+                                ColumnFilter::numeric(v.decimal().to_string())
+                            }),
+                    );
+                }
+                let format = self.formats.column(&self.translators, index);
+                ColumnFilter::exact_cell(column.value(tx), &format)
+            }
+            Rows::Signals { histories, .. } => {
+                let time = self.row_time(ordinal)?;
+                if index == 0 {
+                    return Some(ColumnFilter::numeric(time.to_string()));
+                }
+                let history = histories.get(index - 1)?;
+                let Some(sample) = history.index_at(time) else {
+                    return Some(ColumnFilter::missing_only());
+                };
+                ColumnFilter::exact_signal(history.value_view(Some(sample)))
+            }
+            Rows::None => None,
+        }
+    }
+
+    fn hovered_header(&self) -> Option<usize> {
+        let p = self.pointer?;
+        if !self.layout.header.contains(p) {
+            return None;
+        }
+        self.layout
+            .columns
+            .iter()
+            .find(|c| c.rect.contains(p))
+            .map(|c| c.source_index)
+    }
+
+    #[must_use]
+    pub fn hovered_cell(&self) -> Option<(u64, usize)> {
+        let p = self.pointer?;
+        if !self.layout.body.contains(p) {
+            return None;
+        }
+        let row = self.viewport.row_at(
+            p.y - self.layout.body.top(),
+            self.len(),
+            self.layout.row_height,
+        )?;
+        let col = self
+            .layout
+            .columns
+            .iter()
+            .find(|c| c.rect.left() <= p.x && p.x < c.rect.right())?;
+        Some((row, col.source_index))
+    }
+
+    #[must_use]
+    pub fn column_preview(
+        &self,
+        column: ColumnRef<'_>,
+        ordinal: Option<u64>,
+        allow_example: bool,
+    ) -> ColumnPreview<'_> {
+        const LIMIT: usize = 256;
+        let (index, field, title) = match column {
+            ColumnRef::Registered(i) => (i, self.transaction_column(i), self.column_title(i)),
+            ColumnRef::Available(field) => (self.columns.len(), Some(field), field.title()),
+        };
+        let mut attribute = None;
+        let value = if let Some(field) = field.filter(|f| f.attribute_key().is_some())
+            && let Some(generator) = self.loaded_generator()
+        {
+            let summary = field.summary(generator);
+            if !matches!(field, TransactionColumn::Member { .. }) {
+                attribute = summary;
+            }
+            let at = |i| field.attribute(generator.transactions().get(i)?);
+            ordinal
+                .and_then(|row| self.source_index(row))
+                .and_then(at)
+                .or_else(|| {
+                    if allow_example {
+                        at(summary?.example_row)
+                    } else {
+                        None
+                    }
+                })
+                .map(|value| {
+                    self.formats
+                        .column(&self.translators, index)
+                        .cell(CellValue::Attribute(value), LIMIT, None)
+                        .text
+                })
+        } else {
+            ordinal
+                .filter(|_| index < self.columns.len())
+                .and_then(|row| self.cell_text(row, index, LIMIT))
+        };
+        ColumnPreview {
+            title: title.to_owned(),
+            value: value.unwrap_or_else(|| "—".into()),
+            attribute,
+        }
+    }
+
+    #[must_use]
+    pub fn cell_text(&self, ordinal: u64, source_index: usize, limit: usize) -> Option<String> {
+        match &self.rows {
+            Rows::Generator(generator) => {
+                let tx = generator.transactions().get(self.source_index(ordinal)?)?;
+                if self.is_time_column(source_index) {
+                    return Some(
+                        self.time_readout(
+                            self.transaction_column(source_index)?,
+                            tx,
+                            self.time_column_uses_clock(source_index),
+                        )
+                        .map_or_else(|| "—".into(), |(text, _)| text),
+                    );
+                }
+                Some(self.transaction_cell(tx, source_index, limit).text)
             }
             Rows::Signals { histories, .. } => {
                 let time = self.row_time(ordinal)?;
@@ -2697,9 +3127,6 @@ impl TableModel {
 
 impl Drop for TableModel {
     fn drop(&mut self) {
-        if let Some((_, job)) = &self.query_job {
-            job.cancel();
-        }
         if let Some(order) = self.query_order.take() {
             super::query::retire(order);
         }
@@ -2707,23 +3134,13 @@ impl Drop for TableModel {
 }
 
 impl TableModel {
-    fn transaction_cell(
-        &self,
-        tx: &Transaction,
-        source_index: usize,
-        limit: usize,
-        requested: Option<&dyn Translator>,
-    ) -> Translated {
+    fn transaction_cell(&self, tx: &Transaction, source_index: usize, limit: usize) -> Translated {
         let column = self
             .transaction_column(source_index)
             .expect("transaction column");
-        self.formats.format_cell(
-            &self.translators,
-            column.value(tx),
-            source_index,
-            limit,
-            requested,
-        )
+        self.formats
+            .column(&self.translators, source_index)
+            .cell(column.value(tx), limit, None)
     }
 }
 
@@ -2775,9 +3192,8 @@ impl TableModel {
             Prop::Columns(columns) => Prop::Columns(self.swap_columns(columns)),
             Prop::Widths(widths) => Prop::Widths(self.widths.swap(widths)),
             Prop::Formats(formats) => {
-                let old = self.formats.swap(formats);
-                self.invalidate_window();
-                Prop::Formats(old)
+                self.formats_changing(&formats);
+                Prop::Formats(self.formats.swap(formats))
             }
         }
     }
@@ -3069,7 +3485,7 @@ mod tests {
             MemoryBudget::new(16 * 1024 * 1024),
             Translators::builtin(),
         );
-        model.rows = Rows::Generator(Arc::new(generator));
+        model.set_generator(Arc::new(generator));
         model.state = TableState::Ready;
         model
     }
@@ -3096,6 +3512,722 @@ mod tests {
     }
 
     #[test]
+    fn picker_examples_use_the_table_radix_and_inspection_keeps_missing_values() {
+        let first = transaction(1, 0, "idle");
+        let mut second = transaction(2, 1, "transfer");
+        second.attributes.push(TransactionAttribute {
+            key: "request".into(),
+            value: AttributeValue::Map(vec![("size".into(), AttributeValue::U64(16))]),
+        });
+        let mut table = generator_model(vec![first, second]);
+        let addr = TransactionColumn::Attribute("addr".into());
+        let size = TransactionColumn::member(vec!["request".into(), "size".into()]);
+        let example = |table: &TableModel, field: &TransactionColumn| {
+            table
+                .column_preview(ColumnRef::Available(field), Some(0), true)
+                .value
+        };
+        assert_eq!(example(&table, &addr), "0x80");
+        assert_eq!(example(&table, &size), "0x10");
+        assert_eq!(
+            table
+                .column_preview(ColumnRef::Available(&size), Some(0), false)
+                .value,
+            "—"
+        );
+        let mut doc = Document::new();
+        let panel = crate::panels::PanelId(1);
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::NumberFormat("bin".into()),
+            Instant::now(),
+        );
+        assert_eq!(example(&table, &size), "0b10000");
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::ShowTransactionColumn(size),
+            Instant::now(),
+        );
+        let index = table
+            .columns
+            .visible_indices()
+            .find(|&i| table.column_title(i) == "request.size")
+            .unwrap();
+        assert_eq!(table.cell_text(1, index, 64).as_deref(), Some("0b10000"));
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::ColumnFormat {
+                source_index: index,
+                translator: Some("udec".into()),
+            },
+            Instant::now(),
+        );
+        assert_eq!(
+            table
+                .column_preview(ColumnRef::Registered(index), Some(0), true)
+                .value,
+            "16"
+        );
+    }
+
+    #[test]
+    fn nested_fields_filter_and_copy_distinctly_from_dotted_keys() {
+        let records = ["read", "write"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, operation)| {
+                let mut record = transaction(i as u64 + 1, i as u64, "request");
+                record.attributes.push(TransactionAttribute {
+                    key: "payload.request".into(),
+                    value: AttributeValue::Map(vec![(
+                        "op".into(),
+                        AttributeValue::Text(operation.into()),
+                    )]),
+                });
+                record.attributes.push(TransactionAttribute {
+                    key: "payload.request.op".into(),
+                    value: AttributeValue::Text("unrelated".into()),
+                });
+                record
+            })
+            .collect();
+        let mut table = generator_model(records);
+        let mut doc = Document::new();
+        let panel = crate::panels::PanelId(1);
+        let nested = TransactionColumn::member(vec!["payload.request".into(), "op".into()]);
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::ShowTransactionColumn(nested),
+            Instant::now(),
+        );
+        let index = table
+            .columns
+            .visible_indices()
+            .find(|&i| table.column_title(i) == "payload.request.op")
+            .unwrap();
+        set_filter(
+            &mut table,
+            index,
+            super::super::filter::FilterMode::Exact,
+            "write",
+        );
+        finish_sort(&mut table);
+        assert_eq!(table.len(), 1);
+        table.command(&mut doc, panel, TableCommand::Select(0), Instant::now());
+        let tsv = table.copy_tsv().unwrap();
+        assert!(tsv.lines().next().unwrap().ends_with("payload.request.op"));
+        assert!(tsv.ends_with("\twrite"), "{tsv}");
+    }
+
+    #[test]
+    fn cancelling_a_visibility_change_restores_the_searched_column() {
+        let mut table = generator_model(vec![
+            transaction(1, 10, "transfer"),
+            transaction(2, 20, "idle"),
+        ]);
+        let mut doc = Document::new();
+        let panel = crate::panels::PanelId(1);
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::Search("transfer".into()),
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        let hide = TableCommand::ToggleTransactionColumn(TransactionColumn::Label);
+        table.command(&mut doc, panel, hide.clone(), Instant::now());
+        table.tick(Instant::now());
+        table.command(&mut doc, panel, TableCommand::Cancel, Instant::now());
+        finish_sort(&mut table);
+        assert!(table.columns.transaction_visible(TransactionColumn::Label));
+        assert_eq!(table.search(), "transfer");
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.row_time(0), Some(10));
+        table.command(&mut doc, panel, hide, Instant::now());
+        finish_sort(&mut table);
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn cancelling_after_reset_does_not_transfer_a_filter_to_a_replacement_column() {
+        use super::super::filter::FilterMode;
+        let transfer = |id, src: &str, dst: &str| {
+            let mut row = transaction(id, id * 10, "transfer");
+            for (key, value) in [("src", src), ("dst", dst)] {
+                row.attributes.push(TransactionAttribute {
+                    key: key.into(),
+                    value: AttributeValue::Text(value.into()),
+                });
+            }
+            row
+        };
+        let mut table = generator_model(vec![
+            transfer(1, "east", "west"),
+            transfer(2, "west", "east"),
+        ]);
+        let mut doc = Document::new();
+        let mut apply = |table: &mut TableModel, command| {
+            assert!(table.command(&mut doc, crate::panels::PanelId(1), command, Instant::now()));
+        };
+        let show = |key: &str| {
+            TableCommand::ShowTransactionColumn(TransactionColumn::Attribute(key.into()))
+        };
+        apply(&mut table, show("src"));
+        set_filter(&mut table, 5, FilterMode::Exact, "ok");
+        set_filter(&mut table, 7, FilterMode::Exact, "east");
+        finish_sort(&mut table);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.row_time(0), Some(10));
+
+        apply(&mut table, TableCommand::ResetColumns);
+        table.tick(Instant::now());
+        apply(&mut table, show("dst"));
+        assert!(table.querying());
+        assert_eq!(table.applied_filter(7), None);
+        apply(&mut table, TableCommand::Cancel);
+        finish_sort(&mut table);
+        assert!(
+            table
+                .columns
+                .transaction_visible(TransactionColumn::Attribute("dst".into()))
+        );
+        assert_eq!(table.applied_filter(7), None);
+        assert_eq!(table.len(), 2);
+
+        set_filter(&mut table, 7, FilterMode::Exact, "east");
+        finish_sort(&mut table);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.row_time(0), Some(20));
+    }
+
+    #[test]
+    fn cancelling_a_radix_change_keeps_the_matching_id_without_requerying() {
+        let mut table = generator_model(vec![transaction(0x82a2, 10, "transfer")]);
+        let mut doc = Document::new();
+        let panel = crate::panels::PanelId(1);
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::Search("0x82a2".into()),
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        for change in [
+            TableCommand::NumberFormat("udec".into()),
+            TableCommand::ColumnFormat {
+                source_index: 4,
+                translator: Some("bin".into()),
+            },
+        ] {
+            table.command(&mut doc, panel, change, Instant::now());
+            assert!(table.querying());
+            table.command(&mut doc, panel, TableCommand::Cancel, Instant::now());
+            table.tick(Instant::now());
+            assert!(!table.querying());
+            assert_eq!(table.search(), "0x82a2");
+            assert_eq!(table.cell_text(0, 4, 64).as_deref(), Some("0x82a2"));
+        }
+    }
+
+    #[test]
+    fn cancelling_an_id_format_change_preserves_the_applied_table_radix() {
+        let mut table = generator_model(vec![transaction(16, 10, "transfer")]);
+        let mut doc = Document::new();
+        let mut apply = |table: &mut TableModel, command| {
+            assert!(table.command(&mut doc, crate::panels::PanelId(1), command, Instant::now()));
+        };
+        let id_format = |id: &str| TableCommand::ColumnFormat {
+            source_index: 4,
+            translator: Some(id.into()),
+        };
+        apply(
+            &mut table,
+            TableCommand::ShowTransactionColumn(TransactionColumn::Attribute("addr".into())),
+        );
+        apply(&mut table, id_format("udec"));
+        set_filter(
+            &mut table,
+            4,
+            super::super::filter::FilterMode::Expression,
+            "16",
+        );
+        finish_sort(&mut table);
+        apply(&mut table, TableCommand::NumberFormat("bin".into()));
+        assert!(!table.querying());
+        assert_eq!(table.cell_text(0, 7, 64).as_deref(), Some("0b10000000"));
+
+        apply(&mut table, id_format("hex"));
+        assert!(table.querying());
+        apply(&mut table, TableCommand::Cancel);
+        assert!(!table.querying());
+        assert_eq!(table.cell_text(0, 4, 64).as_deref(), Some("16"));
+        assert_eq!(table.cell_text(0, 7, 64).as_deref(), Some("0b10000000"));
+    }
+
+    #[test]
+    fn search_finds_displayed_null_but_skips_absent_attributes() {
+        let mut absent = transaction(1, 10, "transfer");
+        absent.attributes.truncate(1);
+        let mut explicit = transaction(2, 20, "transfer");
+        explicit.attributes[1].value = AttributeValue::Null;
+        let mut table = generator_model(vec![absent, explicit]);
+        let mut doc = Document::new();
+        let panel = crate::panels::PanelId(1);
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::ShowTransactionColumn(TransactionColumn::Attribute("addr".into())),
+            Instant::now(),
+        );
+        assert_eq!(table.cell_text(0, 7, 64).as_deref(), Some("—"));
+        assert_eq!(table.cell_text(1, 7, 64).as_deref(), Some("null"));
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::Search("null".into()),
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.row_time(0), Some(20));
+    }
+
+    #[test]
+    fn changing_radix_reuses_results_for_text_and_overridden_columns() {
+        use crate::table::filter::FilterMode;
+        let mut table = generator_model(vec![
+            transaction(16, 10, "transfer"),
+            transaction(17, 20, "idle"),
+        ]);
+        let mut doc = Document::new();
+        let panel = crate::panels::PanelId(1);
+        let mut apply = |table: &mut TableModel, command| {
+            assert!(table.command(&mut doc, panel, command, Instant::now()));
+            finish_sort(table);
+        };
+        set_filter(&mut table, 0, FilterMode::Contains, "transfer");
+        finish_sort(&mut table);
+        let one_index = table.budget.used();
+        table.budget.set_limit(one_index);
+        apply(&mut table, TableCommand::NumberFormat("udec".into()));
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.cell_text(0, 4, 64).as_deref(), Some("16"));
+
+        table.budget.set_limit(2 * one_index);
+        apply(
+            &mut table,
+            TableCommand::ColumnFormat {
+                source_index: 4,
+                translator: Some("hex".into()),
+            },
+        );
+        apply(&mut table, TableCommand::Search("0x10".into()));
+        table.budget.set_limit(one_index);
+        apply(&mut table, TableCommand::NumberFormat("bin".into()));
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.cell_text(0, 4, 64).as_deref(), Some("0x10"));
+    }
+
+    #[test]
+    fn search_finds_displayed_ids_and_rechecks_when_formats_change() {
+        let mut table = generator_model(vec![
+            transaction(0x82a2, 10, "transfer"),
+            transaction(0x1234, 20, "transfer"),
+        ]);
+        let mut doc = Document::new();
+        let mut apply = |command| {
+            assert!(table.command(&mut doc, crate::panels::PanelId(1), command, Instant::now()));
+            finish_sort(&mut table);
+            (table.len(), table.row_time(0))
+        };
+        assert_eq!(apply(TableCommand::Search("33442".into())), (0, None));
+        for query in ["0x82a2", "0X82A2", "82a2", "0x82a2"] {
+            assert_eq!(
+                apply(TableCommand::Search(query.into())),
+                (1, Some(10)),
+                "{query}"
+            );
+        }
+        assert_eq!(apply(TableCommand::NumberFormat("bin".into())), (0, None));
+        assert_eq!(
+            apply(TableCommand::Search("0b1000001010100010".into())),
+            (1, Some(10))
+        );
+        assert_eq!(
+            apply(TableCommand::ColumnFormat {
+                source_index: 4,
+                translator: Some("bitmask".into()),
+            }),
+            (0, None)
+        );
+        assert_eq!(apply(TableCommand::Search("0x82a2".into())), (1, Some(10)));
+        assert_eq!(
+            apply(TableCommand::NumberFormat("udec".into())),
+            (1, Some(10))
+        );
+    }
+
+    #[test]
+    fn signal_search_and_numeric_filters_follow_the_displayed_format() {
+        let mut table = signal_model(MemoryBudget::new(16 * 1024 * 1024));
+        let signals = |width, bits: [&str; 2]| {
+            Arc::new(VecHistory {
+                shape: SignalShape::Vector { width },
+                times: vec![7, 9],
+                values: bits
+                    .into_iter()
+                    .map(|v| WaveValue::Bits(v.into()))
+                    .collect(),
+                initial: WaveValue::Unavailable,
+            }) as Arc<dyn SignalHistory>
+        };
+        table
+            .build_signal_rows(vec![
+                signals(
+                    32,
+                    [
+                        "00111111110000000000000000000000",
+                        "00000000000000000000000000000000",
+                    ],
+                ),
+                signals(8, ["11111111", "00001010"]),
+            ])
+            .unwrap();
+        table.state = TableState::Ready;
+        let mut doc = Document::new();
+        let panel = crate::panels::PanelId(1);
+        let exact = table.cell_filter(1, 2);
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::Search("00001010".into()),
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        assert!(table.is_empty());
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::Search(String::new()),
+            Instant::now(),
+        );
+        set_filter(
+            &mut table,
+            2,
+            crate::table::filter::FilterMode::Exact,
+            "00001010",
+        );
+        finish_sort(&mut table);
+        assert!(table.is_empty());
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::SetFilter {
+                source_index: 2,
+                filter: exact,
+            },
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        assert_eq!((table.len(), table.row_time(0)), (1, Some(9)));
+        table.command(&mut doc, panel, TableCommand::ClearFilters, Instant::now());
+        for (index, format, query, expected) in [
+            (2, "hex", "0x0a", 9),
+            (2, "bin", "0b00001010", 9),
+            (2, "sdec", "-1", 7),
+            (2, "udec", "255", 7),
+            (1, "float", "1.5", 7),
+        ] {
+            table.command(
+                &mut doc,
+                panel,
+                TableCommand::ColumnFormat {
+                    source_index: index,
+                    translator: Some(format.into()),
+                },
+                Instant::now(),
+            );
+            table.command(
+                &mut doc,
+                panel,
+                TableCommand::Search(query.into()),
+                Instant::now(),
+            );
+            finish_sort(&mut table);
+            assert_eq!(table.len(), 1, "{query}");
+            assert_eq!(table.row_time(0), Some(expected));
+            assert_eq!(table.cell_text(0, index, 64).as_deref(), Some(query));
+
+            table.command(
+                &mut doc,
+                panel,
+                TableCommand::Search(String::new()),
+                Instant::now(),
+            );
+            set_filter(
+                &mut table,
+                index,
+                crate::table::filter::FilterMode::Expression,
+                query,
+            );
+            finish_sort(&mut table);
+            assert_eq!(table.len(), 1, "{format} filter {query}");
+            assert_eq!(table.row_time(0), Some(expected));
+            table.command(&mut doc, panel, TableCommand::ClearFilters, Instant::now());
+        }
+    }
+
+    #[test]
+    fn nested_fields_are_searchable_inside_their_column() {
+        use crate::table::filter::FilterMode;
+        let mut row = transaction(1, 1, "read");
+        row.attributes[1].value =
+            AttributeValue::Map(vec![("size".into(), AttributeValue::U64(16))]);
+        let mut table = generator_model(vec![row]);
+        table.edit_columns(|c| c.toggle_transaction(TransactionColumn::Attribute("addr".into())));
+        let mut doc = Document::new();
+        let panel = crate::panels::PanelId(1);
+        assert_eq!(table.cell_text(0, 7, 64).as_deref(), Some("map[1]"));
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::Search("0x10".into()),
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        assert!(table.is_empty());
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::Search(String::new()),
+            Instant::now(),
+        );
+        for (mode, query) in [
+            (FilterMode::Contains, "0x10"),
+            (FilterMode::Expression, "10"),
+        ] {
+            set_filter(&mut table, 7, mode, query);
+            finish_sort(&mut table);
+            assert_eq!(table.len(), 1);
+        }
+    }
+
+    #[test]
+    fn mixed_attributes_use_each_cells_display_format() {
+        use crate::table::filter::FilterMode;
+        let values = [
+            AttributeValue::Text("read".into()),
+            AttributeValue::U64(16),
+            AttributeValue::U64(10),
+            AttributeValue::F64(10.0),
+        ];
+        let mut table = generator_model(
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    let mut row = transaction(i as u64 + 1, i as u64, "row");
+                    row.attributes[1].value = value;
+                    row
+                })
+                .collect(),
+        );
+        table.edit_columns(|c| c.toggle_transaction(TransactionColumn::Attribute("addr".into())));
+        assert_eq!(table.cell_text(1, 7, 64).as_deref(), Some("0x10"));
+        assert_eq!(table.cell_text(3, 7, 64).as_deref(), Some("10.0"));
+        for (mode, query, expected) in [
+            (FilterMode::Expression, "10", vec![1, 3]),
+            (FilterMode::Expression, "a", vec![2]),
+            (FilterMode::Exact, "10", vec![]),
+            (FilterMode::Contains, "10", vec![1, 3]),
+        ] {
+            set_filter(&mut table, 7, mode, query);
+            finish_sort(&mut table);
+            assert_eq!(
+                (0..table.len())
+                    .map(|r| table.row_time(r).unwrap())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_byte_filter_distinguishes_equal_length_values() {
+        let mut rows = vec![transaction(1, 1, "row"), transaction(2, 2, "row")];
+        rows[0].attributes[1].value = AttributeValue::Bytes(vec![0, 0xfe]);
+        rows[1].attributes[1].value = AttributeValue::Bytes(vec![0, 0xff]);
+        let mut table = generator_model(rows);
+        table.edit_columns(|c| c.toggle_transaction(TransactionColumn::Attribute("addr".into())));
+        for row in 0..2 {
+            assert_eq!(table.cell_text(row, 7, 64).as_deref(), Some("2 bytes"));
+        }
+        let filter = table.cell_filter(1, 7);
+        table.command(
+            &mut Document::new(),
+            crate::panels::PanelId(1),
+            TableCommand::SetFilter {
+                source_index: 7,
+                filter,
+            },
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        assert_eq!((table.len(), table.row_time(0)), (1, Some(2)));
+    }
+
+    #[test]
+    fn filtering_by_a_real_cell_preserves_its_exact_value() {
+        let mut table = generator_model(
+            [0.3, 0.3_f64.next_up(), 1e-200]
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let mut row = transaction(i as u64 + 1, i as u64, "row");
+                    row.attributes[1].value = AttributeValue::F64(v);
+                    row
+                })
+                .collect(),
+        );
+        table.edit_columns(|c| c.toggle_transaction(TransactionColumn::Attribute("addr".into())));
+        let mut doc = Document::new();
+        let panel = crate::panels::PanelId(1);
+        for row in 0..3 {
+            let filter = table.cell_filter(row, 7);
+            table.command(
+                &mut doc,
+                panel,
+                TableCommand::SetFilter {
+                    source_index: 7,
+                    filter,
+                },
+                Instant::now(),
+            );
+            finish_sort(&mut table);
+            assert_eq!((table.len(), table.row_time(0)), (1, Some(row)));
+            table.command(&mut doc, panel, TableCommand::ClearFilters, Instant::now());
+        }
+    }
+
+    #[test]
+    fn numeric_filters_follow_the_column_radix_and_support_explicit_bases() {
+        use crate::table::filter::FilterMode::Expression;
+        let mut table = generator_model(
+            [2, 10, 16, 0x82a2, u64::MAX]
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| transaction(id, i as u64, "item"))
+                .collect(),
+        );
+        let mut doc = Document::new();
+        let panel = crate::panels::PanelId(1);
+        for (query, expected) in [
+            ("82a2", 3),
+            ("0x82a2", 3),
+            (">= f AND < 11", 2),
+            ("a..f", 1),
+            ("0b10", 0),
+            ("0d10", 1),
+            ("10", 2),
+        ] {
+            set_filter(&mut table, 4, Expression, query);
+            finish_sort(&mut table);
+            assert_eq!(table.len(), 1, "{query}");
+            assert_eq!(table.row_time(0), Some(expected), "{query}");
+        }
+        for (format, expected) in [("bin", 0), ("udec", 1), ("sdec", 1)] {
+            table.command(
+                &mut doc,
+                panel,
+                TableCommand::ColumnFormat {
+                    source_index: 4,
+                    translator: Some(format.into()),
+                },
+                Instant::now(),
+            );
+            finish_sort(&mut table);
+            assert_eq!(table.len(), 1);
+            assert_eq!(table.row_time(0), Some(expected));
+        }
+        set_filter(&mut table, 4, Expression, "-1");
+        finish_sort(&mut table);
+        assert_eq!(table.row_time(0), Some(4));
+        assert_eq!(table.cell_filter(0, 4).unwrap().query, "-1");
+    }
+
+    #[test]
+    fn search_tracks_visible_fields_and_cell_filters_keep_exact_raw_values() {
+        let mut a = transaction(1, 10, "read");
+        let mut b = transaction(2, 20, "read");
+        a.attributes[1].value = AttributeValue::U64(u64::MAX);
+        b.attributes[1].value = AttributeValue::U64(u64::MAX - 1);
+        let mut table = generator_model(vec![a, b]);
+        let mut doc = Document::new();
+        let panel = crate::panels::PanelId(1);
+        let address = TransactionColumn::Attribute("addr".into());
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::Search("0xfffffff".into()),
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        assert!(table.is_empty());
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::ShowTransactionColumn(address.clone()),
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        assert_eq!(table.len(), 2);
+        let column = table
+            .columns
+            .visible_indices()
+            .find(|&i| table.column_title(i) == "addr")
+            .unwrap();
+        assert_eq!(
+            table.cell_text(0, column, 64).unwrap(),
+            "0xffffffffffffffff"
+        );
+        let filter = table.cell_filter(0, column);
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::SetFilter {
+                source_index: column,
+                filter,
+            },
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.row_time(0), Some(10));
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::ToggleTransactionColumn(address),
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        assert!(table.is_empty());
+        table.command(
+            &mut doc,
+            panel,
+            TableCommand::Search(String::new()),
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.row_time(0), Some(10));
+    }
+
+    #[test]
     #[ignore = "10M resident transactions; run in release mode"]
     fn ten_million_transactions_filter_on_background_worker() {
         use super::super::filter::FilterMode;
@@ -3115,7 +4247,7 @@ mod tests {
             .collect();
         let mut model = generator_model(rows);
         set_filter(&mut model, 1, FilterMode::Expression, "> 5000000");
-        set_filter(&mut model, 4, FilterMode::Expression, "<= 9000000");
+        set_filter(&mut model, 4, FilterMode::Expression, "<= 0d9000000");
         let start = std::time::Instant::now();
         finish_sort(&mut model);
         assert_eq!(model.len(), 3_999_999);
@@ -3162,7 +4294,12 @@ mod tests {
         assert_eq!(model.row_time(0), Some(280));
         assert_eq!(model.active_ordinal(), Some(4));
         assert!(model.applied_sort().unwrap().descending);
-        set_filter(&mut model, 7, FilterMode::Expression, "= 9007199254740993");
+        set_filter(
+            &mut model,
+            7,
+            FilterMode::Expression,
+            "= 0d9007199254740993",
+        );
         finish_sort(&mut model);
         assert_eq!(model.len(), 1);
         assert_eq!(model.row_time(0), Some(200));
@@ -3240,7 +4377,7 @@ mod tests {
     fn filtered_sort_admission_includes_bitmap_and_retained_index() {
         use super::super::filter::FilterMode;
         let mut model = generator_model((1..=100).map(|i| transaction(i, i, "row")).collect());
-        set_filter(&mut model, 4, FilterMode::Expression, ">= 99");
+        set_filter(&mut model, 4, FilterMode::Expression, ">= 0d99");
         finish_sort(&mut model);
         let bitmap = super::super::filter::index::required_bytes(100).unwrap();
         assert_eq!(model.budget.used(), bitmap);
@@ -3782,7 +4919,7 @@ mod tests {
             TableCommand::ShowTransactionColumn(TransactionColumn::Attribute("pc".into())),
             TableCommand::ToggleTransactionColumn(TransactionColumn::Duration),
             TableCommand::ToggleTransactionColumn(TransactionColumn::Status),
-            TableCommand::ToggleTransactionColumn(TransactionColumn::Attributes),
+            TableCommand::ToggleTransactionColumn(TransactionColumn::Id),
             TableCommand::MoveColumn {
                 source_index: 7,
                 before: Some(0),
@@ -3846,6 +4983,7 @@ mod tests {
             data: vec![0xff; 37_500],
         };
         let mut model = generator_model(vec![record]);
+        model.edit_columns(|c| c.toggle_transaction(TransactionColumn::Attributes));
         let mut doc = Document::new();
         let panel = crate::panels::PanelId(1);
         model.command(
@@ -3883,7 +5021,6 @@ mod tests {
             TransactionColumn::Begin,
             TransactionColumn::Duration,
             TransactionColumn::Status,
-            TransactionColumn::Attributes,
         ] {
             model.command(
                 &mut doc,
@@ -4011,7 +5148,7 @@ mod tests {
         assert!(!model.window.rows[3].cells[cell].missing);
         assert_eq!(model.window.rows[3].cells[cell].text, "null");
         model.resize_column(slot, 240.0);
-        model.edit_columns(|c| c.move_transaction(slot, Some(1)));
+        model.edit_columns(|c| c.move_transaction(slot, Some(4)));
         model.edit_columns(|c| c.toggle_transaction(attribute.clone()));
         model.edit_columns(|c| c.toggle_transaction(attribute.clone()));
         assert_eq!(model.widths[slot], Some(240.0));
@@ -4087,7 +5224,7 @@ mod tests {
             model
                 .copy_tsv()
                 .unwrap()
-                .contains(&format!("z\t{}\t8\tok", big + 2))
+                .contains(&format!("z\t0x1e\t{}\t8\tok", big + 2))
         );
         assert_eq!(model.window.rows[0].time, big + 1);
         model.cycle_sort(1);
@@ -4160,7 +5297,7 @@ mod tests {
                 .unwrap()
                 .split('\t')
                 .collect::<Vec<_>>(),
-            ["open", "10", "—", "—", "open", "addr=0x80"]
+            ["open", "0x1", "10", "—", "—", "open"]
         );
         let mut doc = Document::new();
         let panel = crate::panels::PanelId(1);
@@ -4514,12 +5651,60 @@ mod tests {
     }
 
     #[test]
+    fn fitting_a_filtered_duration_keeps_the_clock_unit_readable() {
+        use crate::clock::ClockTimeline;
+        use crate::scene::{MonoMeasure, Prim, Scene, TextCache};
+        let mut table = generator_model(vec![transaction(1, 10, "transfer")]);
+        let clock = ClockTimeline::new(vec![(0, 100, 2)], false).unwrap();
+        table.linked_clock = Some(("clk".into(), Arc::new(clock)));
+        set_filter(
+            &mut table,
+            2,
+            super::super::filter::FilterMode::Expression,
+            "4",
+        );
+        finish_sort(&mut table);
+        for zoom in [0.75, 1.0, 1.5, 2.0] {
+            let theme = Theme::volna(true).zoomed(zoom);
+            let width = table.column_fit_width(2, &theme, &mut MonoMeasure).unwrap();
+            table.resize_column(2, width);
+            table.layout(
+                Rect::from_xywh(0.0, 0.0, 1800.0, 400.0),
+                &theme,
+                &mut MonoMeasure,
+            );
+            let header = table
+                .layout
+                .columns
+                .iter()
+                .find(|c| c.source_index == 2)
+                .unwrap()
+                .header;
+            let mut scene = Scene::default();
+            super::super::paint::paint(
+                &table,
+                &theme,
+                &mut TextCache::default(),
+                &mut MonoMeasure,
+                &mut scene,
+            );
+            assert!(scene.prims.iter().any(|prim| {
+                matches!(prim, Prim::Text { origin, text, .. }
+                    if *origin == header.title.origin && text == "Duration (clk)")
+            }));
+            let filter = header.filter.unwrap();
+            assert!(header.title.right() <= filter.left());
+            assert!(header.format.unwrap().right() <= filter.left());
+            assert!(filter.right() <= header.sort_target.left());
+        }
+    }
+
+    #[test]
     fn header_arrows_follow_applied_sort_without_moving_the_format_control() {
         use crate::icons::IconName;
         use crate::scene::{MonoMeasure, Prim, Scene, TextCache};
 
         let mut model = generator_model(vec![transaction(2, 0, "row"), transaction(1, 1, "row")]);
-        model.edit_columns(|c| c.toggle_transaction(TransactionColumn::Id));
         let theme = Theme::volna(true);
         model.layout(
             Rect::from_xywh(0.0, 0.0, 1400.0, 400.0),
@@ -4581,10 +5766,46 @@ mod tests {
     }
 
     #[test]
+    fn wide_tables_keep_identifiers_near_typical_labels_and_respect_manual_widths() {
+        use crate::scene::MonoMeasure;
+        let typical = "a".repeat(46);
+        let mut records: Vec<_> = (1..=128).map(|i| transaction(i, i, &typical)).collect();
+        records[0] = transaction(1, 1, &"x".repeat(2048));
+        let mut model = generator_model(records);
+        for zoom in [1.0, 1.5] {
+            let theme = Theme::volna(true).zoomed(zoom);
+            let text = MonoMeasure.text_width(&typical, FontRole::Mono, theme.mono_size);
+            let bounds = Rect::from_xywh(0.0, 0.0, 2576.0, 600.0);
+            model.layout(bounds, &theme, &mut MonoMeasure);
+            let label = model.layout.columns[0].rect;
+            let id = model.layout.columns[1].rect;
+            assert!(label.width() >= text + 2.0 * CELL_PADDING * zoom);
+            assert!(id.left() - label.left() < text + 48.0 * zoom);
+            model.viewport.top = 70;
+            model.layout(bounds, &theme, &mut MonoMeasure);
+            assert_eq!(model.layout.columns[1].rect.left(), id.left());
+            model.layout(
+                Rect::from_xywh(0., 0., 850.0 * zoom, 600.),
+                &theme,
+                &mut MonoMeasure,
+            );
+            assert!(model.layout.content_width <= model.layout.body.width() + 0.01);
+        }
+        model.resize_column(0, 320.0);
+        model.layout(
+            Rect::from_xywh(0., 0., 2600., 400.),
+            &Theme::volna(false),
+            &mut MonoMeasure,
+        );
+        assert_eq!(model.layout.columns[0].rect.width(), 320.0);
+    }
+
+    #[test]
     fn trailing_column_fills_space_until_dragged_and_reset_restores_auto_width() {
         let mut model = generator_model(vec![transaction(1, 0, "row")]);
+        model.edit_columns(|c| c.toggle_transaction(TransactionColumn::Attributes));
         let theme = Theme::one_dark().zoomed(1.5);
-        let bounds = Rect::from_xywh(20.0, 30.0, 1600.0, 240.0);
+        let bounds = Rect::from_xywh(20.0, 30.0, 1850.0, 240.0);
         model.layout(bounds, &theme, &mut crate::scene::MonoMeasure);
         let attributes = *model.layout.columns.last().unwrap();
         assert!((attributes.rect.right() - model.layout.header.right()).abs() < 0.01);
@@ -4636,6 +5857,12 @@ mod tests {
         );
         assert!((model.layout.columns.last().unwrap().rect.width() - width).abs() < 0.01);
         model.command(&mut doc, panel, TableCommand::ResetColumns, now);
+        model.command(
+            &mut doc,
+            panel,
+            TableCommand::ShowTransactionColumn(TransactionColumn::Attributes),
+            now,
+        );
         model.layout(bounds, &theme, &mut crate::scene::MonoMeasure);
         assert!(model.widths.iter().all(Option::is_none));
         assert!(
@@ -4663,6 +5890,7 @@ mod tests {
             })
             .collect();
         let mut model = generator_model(records);
+        model.edit_columns(|c| c.toggle_transaction(TransactionColumn::Attributes));
         let theme = Theme::one_dark();
         let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 10_000.0);
         model.layout(bounds, &theme, &mut crate::scene::MonoMeasure);
@@ -4679,7 +5907,7 @@ mod tests {
 
         let mut record = transaction(1, 0, "row");
         record.attributes[1].key = "α".repeat(1000);
-        let preview = model.transaction_cell(&record, 6, 32, None).text;
+        let preview = model.transaction_cell(&record, 6, 32).text;
         assert!(preview.ends_with('…'));
         assert!(preview.len() <= 32);
     }
@@ -4690,7 +5918,7 @@ mod tests {
             transaction(1, 0, "short"),
             transaction(2, 1, &"x".repeat(300)),
         ]);
-        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 100.0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 76.0);
         let theme = Theme::one_dark();
         model.layout(bounds, &theme, &mut crate::scene::MonoMeasure);
         let short = model
@@ -4704,7 +5932,7 @@ mod tests {
         assert!(long > 2100.0);
         let zoomed = theme.zoomed(2.0);
         model.layout(
-            Rect::from_xywh(0.0, 0.0, 2000.0, 200.0),
+            Rect::from_xywh(0.0, 0.0, 2000.0, 152.0),
             &zoomed,
             &mut crate::scene::MonoMeasure,
         );
@@ -4746,7 +5974,7 @@ mod tests {
             MemoryBudget::new(16 * 1024 * 1024),
             Translators::builtin(),
         );
-        model.rows = Rows::Generator(generator);
+        model.set_generator(generator);
         model.state = TableState::Ready;
         model.layout.body = Rect::from_xywh(0.0, 0.0, 800.0, 10_000.0);
         model.layout.row_height = ROW_HEIGHT;
@@ -4756,7 +5984,7 @@ mod tests {
         assert_eq!(model.active_ordinal(), Some(899));
         assert_eq!(
             model.copy_tsv().unwrap(),
-            "Label\tBegin\tDuration\tStatus\tAttributes · preview\nrow 900\t3600\t8\tok\taddr=0x80"
+            "Label\tID\tBegin\tDuration\tStatus\nrow 900\t0x384\t3600\t8\tok"
         );
     }
 
@@ -4941,6 +6169,194 @@ mod tests {
     }
 
     #[test]
+    fn duration_filters_follow_header_units_and_respect_explicit_time_units() {
+        use crate::table::filter::FilterMode::Expression;
+        let mut table = generator_model(
+            [(10, 4110), (20, 3980), (30, 5000), (40, 411)]
+                .into_iter()
+                .map(|(begin, duration)| {
+                    let mut tx = transaction(begin, begin, "transfer");
+                    tx.end = begin + duration;
+                    tx
+                })
+                .collect(),
+        );
+        table.filter_unit = crate::trace::Unit {
+            timescale: -12,
+            name: None,
+        };
+        table.linked_clock = Some((
+            "clk".into(),
+            Arc::new(crate::clock::ClockTimeline::new(vec![(10, 6000, 10)], false).unwrap()),
+        ));
+        assert_eq!(table.cell_text(0, 2, 64).as_deref(), Some("411"));
+        for (query, expected) in [
+            ("411", vec![10]),
+            ("< 500", vec![10, 20, 40]),
+            ("398..411", vec![10, 20]),
+            ("4110 ticks", vec![10]),
+            ("4.11 ns", vec![10]),
+            ("411", vec![10]),
+        ] {
+            set_filter(&mut table, 2, Expression, query);
+            finish_sort(&mut table);
+            let rows: Vec<_> = (0..table.len())
+                .map(|i| table.row_time(i).unwrap())
+                .collect();
+            assert_eq!(rows, expected, "{query}");
+        }
+        assert!(table.command(
+            &mut Document::new(),
+            crate::panels::PanelId(1),
+            TableCommand::ColumnFormat {
+                source_index: 2,
+                translator: Some(TIME_FORMAT_RAW.into()),
+            },
+            Instant::now(),
+        ));
+        finish_sort(&mut table);
+        assert_eq!(table.column_header_title(2), "Duration (ps)");
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.row_time(0), Some(40));
+    }
+
+    #[test]
+    fn search_and_cell_filters_find_displayed_fractional_clock_values() {
+        let mut a = transaction(1, 4, "read");
+        a.end = 14;
+        let mut b = transaction(2, 6, "read");
+        b.end = 18;
+        let mut table = generator_model(vec![a, b]);
+        table.linked_clock = Some((
+            "clk".into(),
+            Arc::new(crate::clock::ClockTimeline::new(vec![(3, 60, 3)], false).unwrap()),
+        ));
+        let mut doc = Document::new();
+        let panel = crate::panels::PanelId(1);
+        assert_eq!(table.cell_text(0, 2, 64).as_deref(), Some("3.33"));
+        let filter = table.cell_filter(0, 2);
+        assert_eq!(filter.as_ref().unwrap().query, "3.33");
+        for command in [
+            TableCommand::Search("3.33".into()),
+            TableCommand::Search("0 + 0.33".into()),
+            TableCommand::SetFilter {
+                source_index: 2,
+                filter,
+            },
+            TableCommand::Search(String::new()),
+        ] {
+            table.command(&mut doc, panel, command, Instant::now());
+            finish_sort(&mut table);
+            assert_eq!(table.len(), 1);
+            assert_eq!(table.row_time(0), Some(4));
+        }
+    }
+
+    #[test]
+    fn duration_filters_track_period_changes_and_missing_clock_values() {
+        use crate::table::filter::FilterMode::Expression;
+        let mut open = transaction(4, 28, "open");
+        open.status = Status::Open;
+        let mut table = generator_model(vec![
+            transaction(1, 0, "before clock"),
+            transaction(2, 4, "fast"),
+            transaction(3, 24, "slow"),
+            open,
+        ]);
+        table.linked_clock = Some((
+            "clk".into(),
+            Arc::new(
+                crate::clock::ClockTimeline::new(vec![(4, 16, 2), (20, 40, 4)], false).unwrap(),
+            ),
+        ));
+        let missing = table.cell_filter(3, 2);
+        set_filter(&mut table, 2, Expression, "2 AND 8 ticks");
+        finish_sort(&mut table);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.row_time(0), Some(24));
+        table.command(
+            &mut Document::new(),
+            crate::panels::PanelId(1),
+            TableCommand::SetFilter {
+                source_index: 2,
+                filter: missing,
+            },
+            Instant::now(),
+        );
+        finish_sort(&mut table);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.row_time(0), Some(0));
+        assert_eq!(table.row_time(1), Some(28));
+    }
+
+    #[test]
+    fn duration_bars_compare_the_displayed_units_across_clock_rates() {
+        use crate::scene::{MonoMeasure, Prim, Scene, TextCache};
+
+        let mut fast = transaction(1, 0, "fast");
+        fast.end = 10;
+        let mut slow = transaction(2, 24, "slow");
+        slow.end = 44;
+        let mut short = transaction(3, 48, "short");
+        short.end = 58;
+        let mut table = generator_model(vec![fast, slow, short]);
+        table.linked_clock = Some((
+            "clk".into(),
+            Arc::new(
+                crate::clock::ClockTimeline::new(vec![(0, 20, 2), (24, 64, 4)], false).unwrap(),
+            ),
+        ));
+        let bars = |table: &mut TableModel| {
+            let theme = Theme::one_dark();
+            table.layout(
+                Rect::from_xywh(0.0, 0.0, 1200.0, 300.0),
+                &theme,
+                &mut MonoMeasure,
+            );
+            let mut scene = Scene::default();
+            crate::table::paint::paint(
+                table,
+                &theme,
+                &mut TextCache::default(),
+                &mut MonoMeasure,
+                &mut scene,
+            );
+            let widths: Vec<_> = scene
+                .prims
+                .iter()
+                .filter_map(|p| match p {
+                    Prim::Quad { rect, fill, .. }
+                        if *fill == theme.panel.icon_accent
+                            && rect.top() >= table.layout.body.top() =>
+                    {
+                        Some(rect.width())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(widths.len(), 3);
+            assert!(widths[0] > 0.0);
+            widths
+        };
+        let cycles = bars(&mut table);
+        assert_eq!(table.cell_text(2, 2, 64).as_deref(), Some("2.50"));
+        assert!((cycles[0] - cycles[1]).abs() < 0.01);
+        assert!((cycles[0] - 2.0 * cycles[2]).abs() < 0.01);
+        table.command(
+            &mut Document::new(),
+            crate::panels::PanelId(1),
+            TableCommand::ColumnFormat {
+                source_index: 2,
+                translator: Some(TIME_FORMAT_RAW.into()),
+            },
+            Instant::now(),
+        );
+        let ticks = bars(&mut table);
+        assert!((ticks[1] - 2.0 * ticks[0]).abs() < 0.01);
+        assert!((ticks[0] - ticks[2]).abs() < 0.01);
+    }
+
+    #[test]
     fn time_columns_show_units_in_header_and_default_to_linked_clock_cycles() {
         use crate::clock::ClockTimeline;
         use crate::scene::MonoMeasure;
@@ -4963,8 +6379,8 @@ mod tests {
         assert_eq!(model.column_header_title(3), "End (ps)");
         assert!(model.column_format_badge(1).is_none());
         assert!(model.column_formats(1).is_none());
-        assert_eq!(model.window.rows[0].cells[1].text, "20");
-        assert_eq!(model.window.rows[0].cells[2].text, "30");
+        assert_eq!(model.window.rows[0].cells[2].text, "20");
+        assert_eq!(model.window.rows[0].cells[3].text, "30");
 
         // With a linked 10-tick clock starting at t=10: Begin/Duration default to cycles
         // and show the unit via the header format pill instead of duplicating it in the title.
@@ -4975,13 +6391,23 @@ mod tests {
 
         assert_eq!(model.column_header_title(1), "Begin (clk)");
         assert_eq!(model.column_header_title(2), "Duration (clk)");
+        let duration = model
+            .layout
+            .columns
+            .iter()
+            .find(|c| c.source_index == 2)
+            .unwrap();
+        assert!(
+            duration.header.title.width()
+                >= MonoMeasure.text_width("Duration (clk)", FontRole::Mono, theme.mono_size)
+        );
         assert_eq!(model.column_header_title(3), "End (clk)");
         let badge = model.column_format_badge(1).expect("clock format badge");
         assert_eq!(badge.badge, "clk");
         assert!(badge.inherited);
-        assert_eq!(model.window.rows[0].cells[1].text, "1");
-        assert_eq!(model.window.rows[0].cells[2].text, "3");
-        assert_eq!(model.window.rows[0].cells[3].status, Some(vtr::Status::Ok));
+        assert_eq!(model.window.rows[0].cells[2].text, "1");
+        assert_eq!(model.window.rows[0].cells[3].text, "3");
+        assert_eq!(model.window.rows[0].cells[4].status, Some(vtr::Status::Ok));
 
         // Switching Begin to raw timestamp units updates only Begin to ps and raw ticks.
         let mut doc = Document::new();
@@ -5001,8 +6427,8 @@ mod tests {
         let badge = model.column_format_badge(1).expect("raw format badge");
         assert_eq!(badge.badge, "ps");
         assert!(!badge.inherited);
-        assert_eq!(model.window.rows[0].cells[1].text, "20");
-        assert_eq!(model.window.rows[0].cells[2].text, "3");
+        assert_eq!(model.window.rows[0].cells[2].text, "20");
+        assert_eq!(model.window.rows[0].cells[3].text, "3");
 
         // Switching Begin back to default restores clock cycles.
         assert!(model.command(
@@ -5016,6 +6442,6 @@ mod tests {
         ));
         model.layout(bounds, &theme, &mut MonoMeasure);
         assert_eq!(model.column_header_title(1), "Begin (clk)");
-        assert_eq!(model.window.rows[0].cells[1].text, "1");
+        assert_eq!(model.window.rows[0].cells[2].text, "1");
     }
 }

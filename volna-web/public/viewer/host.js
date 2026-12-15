@@ -222,7 +222,12 @@ window.volnaReady = () => {
   clearTimeout(startupTimer);
   startupProgress.hidden = true;
   status.hidden = true;
-  document.querySelectorAll('#viewer-actions button').forEach(button => { button.disabled = false; });
+  const actions = document.getElementById('viewer-actions');
+  actions.querySelectorAll('button').forEach(button => { button.disabled = false; });
+  new ResizeObserver(([entry]) => {
+    const inline = status.hidden && error.hidden;
+    viewer.set_statusbar_inset(inline ? entry.borderBoxSize[0].inlineSize : 0);
+  }).observe(actions, { box: 'border-box' });
   if (document.body.dataset.sample === 'true') void openSample();
 };
 

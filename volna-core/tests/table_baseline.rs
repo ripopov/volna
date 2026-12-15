@@ -72,6 +72,148 @@ fn finish_query(app: &mut App, panel: volna_core::panels::PanelId) {
 }
 
 #[test]
+fn raw_duration_and_its_search_survive_workspace_restore() {
+    use vtr::{Recorder, SourceOptions};
+    let file = tempfile::Builder::new().suffix(".vtr").tempfile().unwrap();
+    let mut writer = vtr::Writer::create(file.path()).unwrap();
+    let clock = writer.clock(SourceOptions::new("clk", None)).unwrap();
+    let g = writer
+        .transactions::<()>(SourceOptions::new("work", None), "TX")
+        .unwrap();
+    writer.associate_clock(g, clock).unwrap();
+    let tx = writer.begin_at(g, 0, &(), None).unwrap();
+    writer.end_at(tx, 10, vtr::Status::Ok).unwrap();
+    writer.clock_run(clock, 0, 2).unwrap();
+    writer.advance_time(20).unwrap();
+    writer.close().unwrap();
+    let mut app = App::new();
+    app.handle(Command::Open(OpenSpec::Path(file.path().into())));
+    complete_pending(&mut app);
+    let volna_trace::data::source::Lookup::Found(id) = app
+        .doc
+        .hierarchy(TraceId::A)
+        .unwrap()
+        .find_generator(&["work"])
+    else {
+        panic!()
+    };
+    app.handle(Command::OpenTable {
+        selected: a_all(vec![Member::Generator(id)]),
+        clicked: None,
+    });
+    let panel = app.panels.focused_id();
+    complete_pending(&mut app);
+    frame(&mut app, panel);
+    let duration = |app: &App| {
+        app.panels
+            .get(panel)
+            .unwrap()
+            .kind
+            .table()
+            .unwrap()
+            .cell_text(0, 2, 256)
+            .unwrap()
+    };
+    assert_eq!(duration(&app), "5");
+    app.handle(Command::Table(
+        panel,
+        TableCommand::ColumnFormat {
+            source_index: 2,
+            translator: Some("time".into()),
+        },
+    ));
+    assert_eq!(duration(&app), "10");
+    app.handle(Command::Table(panel, TableCommand::Search("10".into())));
+    finish_query(&mut app, panel);
+    let saved = Workspace::capture(
+        &app,
+        volna_core::testing::paths("file:///tmp/clock.vtr"),
+        None,
+    )
+    .unwrap();
+    Workspace::parse(&saved.to_bytes().unwrap())
+        .unwrap()
+        .prepare(
+            &app,
+            "file:///tmp/clock.vtr",
+            "file:///tmp/clock.vtr.volna.json",
+        )
+        .unwrap()
+        .commit(&mut app)
+        .unwrap();
+    complete_pending(&mut app);
+    finish_query(&mut app, panel);
+    assert_eq!(
+        app.panels
+            .get(panel)
+            .unwrap()
+            .kind
+            .table()
+            .unwrap()
+            .search(),
+        "10"
+    );
+    assert_eq!(duration(&app), "10");
+}
+
+#[test]
+fn unlabeled_records_open_and_reset_to_identity_and_timing() {
+    use vtr::{Recorder, SourceOptions, Status, Value, Writer};
+    let file = tempfile::Builder::new().suffix(".vtr").tempfile().unwrap();
+    let mut writer = Writer::create(file.path()).unwrap();
+    let generator = writer
+        .transactions::<()>(SourceOptions::new("requests", None), "REQUEST")
+        .unwrap();
+    let key = writer.intern("channel").unwrap();
+    for time in [1, 3] {
+        let tx = writer.begin_at(generator, time, &(), None).unwrap();
+        if time == 3 {
+            writer
+                .attribute(tx.owner(), key, Value::Text("east".into()))
+                .unwrap();
+        }
+        writer.end_at(tx, time + 1, Status::Ok).unwrap();
+    }
+    writer.close().unwrap();
+    let mut app = App::new();
+    app.set_session(OpenSpec::Path(file.path().into()).open().unwrap());
+    app.handle(Command::OpenTable {
+        selected: a_all(vec![Member::Generator(0)]),
+        clicked: None,
+    });
+    let panel = app.panels.focused_id();
+    complete_pending(&mut app);
+    let headings = |app: &mut App| {
+        frame(app, panel);
+        let table = app.panels.get(panel).unwrap().kind.table().unwrap();
+        table
+            .layout
+            .columns
+            .iter()
+            .map(|c| table.column_title(c.source_index).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let expected = ["ID", "Begin", "End", "Duration", "Status"];
+    assert_eq!(headings(&mut app), expected);
+    let table = app.panels.get(panel).unwrap().kind.table().unwrap();
+    let channel = table
+        .loaded_generator()
+        .unwrap()
+        .attribute_catalogue()
+        .iter()
+        .find(|a| a.key == "attributes.channel")
+        .unwrap();
+    assert_eq!(channel.rows, 1);
+    app.handle(Command::Table(
+        panel,
+        TableCommand::ShowTransactionColumn(TransactionColumn::Attribute(channel.key.clone())),
+    ));
+    assert!(headings(&mut app).contains(&"attributes.channel".to_owned()));
+    app.handle(Command::Table(panel, TableCommand::ResetColumns));
+    assert_eq!(headings(&mut app), expected);
+}
+
+#[test]
 fn logs_can_explicitly_open_a_table_with_formatted_filterable_sortable_columns() {
     let mut app = App::new();
     app.set_session(log_fixture());
@@ -390,7 +532,7 @@ fn generator_table_loads_selects_follows_copies_and_keeps_bounded_rows() {
         table
             .copy_tsv()
             .unwrap()
-            .starts_with("Label\tBegin\tDuration\tStatus\tAttributes · preview\n")
+            .starts_with("Label\tID\tBegin\tDuration\tStatus\n")
     );
 
     let selection = app.doc.selection().expect("the row is the selection");
@@ -401,7 +543,7 @@ fn generator_table_loads_selects_follows_copies_and_keeps_bounded_rows() {
     );
     app.handle(Command::Table(
         panel,
-        TableCommand::ToggleTransactionColumn(TransactionColumn::Id),
+        TableCommand::ShowTransactionColumn(TransactionColumn::Id),
     ));
     frame(&mut app, panel);
     let table = app.panels.get(panel).unwrap().kind.table().unwrap();
@@ -509,6 +651,7 @@ fn fixed_signal_set_builds_shared_change_axis_and_workspace_reopens_at_first_row
         },
     ));
     app.handle(Command::Table(panel, TableCommand::ToggleFilters));
+    app.handle(Command::Table(panel, TableCommand::Search("0".into())));
 
     let saved = Workspace::capture(
         &app,
@@ -521,7 +664,7 @@ fn fixed_signal_set_builds_shared_change_axis_and_workspace_reopens_at_first_row
         match value {
             serde_json::Value::Object(object) => {
                 (object.get("kind").and_then(|value| value.as_str()) == Some("table")
-                    && object.get("version").and_then(serde_json::Value::as_u64) == Some(9))
+                    && object.get("version").and_then(serde_json::Value::as_u64) == Some(10))
                     || object.values().any(contains_current_table)
             }
             serde_json::Value::Array(values) => values.iter().any(contains_current_table),
@@ -553,6 +696,8 @@ fn fixed_signal_set_builds_shared_change_axis_and_workspace_reopens_at_first_row
     assert_eq!(restored.viewport.top, 0);
     assert_eq!(restored.active, None);
     assert_eq!(restored.widths[1], Some(750.0));
+    assert_eq!(restored.search(), "0");
+    assert_eq!(restored.filters[0], Some(filter));
     assert_eq!(restored.formats.get(), &formats);
     app.handle(Command::Table(panel, TableCommand::ToggleSignalColumn(1)));
     frame(&mut app, panel);
@@ -647,7 +792,7 @@ fn attribute_layout_roundtrips_hidden_keys_widths_order_and_undo() {
         panel,
         TableCommand::MoveColumn {
             source_index: 7,
-            before: Some(1),
+            before: Some(4),
         },
     ));
     app.handle(Command::Table(

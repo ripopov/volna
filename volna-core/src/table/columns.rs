@@ -1,6 +1,10 @@
 //! Column identity, visibility and order for transaction and signal tables.
 
-use volna_trace::data::transactions::{AttributeValue, Transaction, TransactionAttribute};
+use crate::clock::{ClockTimeline, CycleReadout};
+use crate::data::loaded_tracks::LoadedGenerator;
+use volna_trace::data::transactions::{
+    AttributeSummary, AttributeType, AttributeValue, Transaction, TransactionAttribute,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum CellValue<'a> {
@@ -10,6 +14,17 @@ pub(super) enum CellValue<'a> {
     Text(&'a str),
     Attribute(&'a AttributeValue),
     Attributes(&'a [TransactionAttribute]),
+}
+
+impl CellValue<'_> {
+    pub fn native_integer(self) -> Option<u64> {
+        match self {
+            Self::Number(v) => Some(v),
+            Self::Attribute(AttributeValue::U64(v) | AttributeValue::Pointer(v)) => Some(*v),
+            Self::Attribute(AttributeValue::I64(v)) => Some(*v as u64),
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn attributes(
@@ -29,6 +44,18 @@ pub enum TransactionColumn {
     Status,
     Attributes,
     Attribute(String),
+    Member { path: Vec<String>, name: String },
+}
+
+pub enum ColumnRef<'a> {
+    Registered(usize),
+    Available(&'a TransactionColumn),
+}
+
+pub struct ColumnPreview<'a> {
+    pub title: String,
+    pub value: String,
+    pub attribute: Option<&'a AttributeSummary>,
 }
 
 impl TransactionColumn {
@@ -43,25 +70,96 @@ impl TransactionColumn {
     ];
     pub const DEFAULT: [Self; 5] = [
         Self::Label,
+        Self::Id,
         Self::Begin,
         Self::Duration,
         Self::Status,
-        Self::Attributes,
     ];
+
+    #[must_use]
+    pub fn member(path: Vec<String>) -> Self {
+        let name = path.join(".");
+        Self::Member { path, name }
+    }
+
+    pub fn attribute_key(&self) -> Option<&str> {
+        match self {
+            Self::Label => Some("vtr.label"),
+            Self::Attribute(key) => Some(key),
+            Self::Member { path, .. } => path.first().map(String::as_str),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn attribute<'a>(&self, tx: &'a Transaction) -> Option<&'a AttributeValue> {
+        let key = self.attribute_key()?;
+        let mut value = &tx.attributes.iter().find(|a| a.key == key)?.value;
+        if let Self::Member { path, .. } = self {
+            for part in &path[1..] {
+                let AttributeValue::Map(fields) = value.resolved() else {
+                    return None;
+                };
+                value = &fields.iter().find(|(key, _)| key == part)?.1;
+            }
+        }
+        Some(value.resolved())
+    }
+
+    pub(super) fn filter_type(&self, generator: &LoadedGenerator) -> AttributeType {
+        match self {
+            Self::Begin | Self::Duration | Self::End => AttributeType::Time,
+            Self::Id => AttributeType::U64,
+            Self::Status => AttributeType::Text,
+            // A member's type can vary even when its parent is always a map.
+            Self::Attributes | Self::Member { .. } => AttributeType::Mixed,
+            Self::Label | Self::Attribute(_) => self
+                .summary(generator)
+                .map_or(AttributeType::Mixed, |entry| entry.value_type),
+        }
+    }
+
+    pub(super) fn summary<'a>(
+        &self,
+        generator: &'a LoadedGenerator,
+    ) -> Option<&'a AttributeSummary> {
+        let key = self.attribute_key()?;
+        let catalogue = generator.attribute_catalogue();
+        let index = catalogue
+            .binary_search_by_key(&key, |a| a.key.as_str())
+            .ok()?;
+        Some(&catalogue[index])
+    }
+
+    pub(super) fn example<'a>(&self, generator: &'a LoadedGenerator) -> Option<&'a AttributeValue> {
+        let entry = self.summary(generator)?;
+        if entry.value_type == AttributeType::Mixed {
+            return None;
+        }
+        self.attribute(generator.transactions().get(entry.example_row)?)
+    }
+
+    pub(super) fn clock_value(
+        &self,
+        tx: &Transaction,
+        clock: &ClockTimeline,
+    ) -> Option<CycleReadout> {
+        let time = match self {
+            Self::Begin => tx.begin,
+            _ if tx.status == vtr::Status::Open => return None,
+            Self::End => tx.end,
+            Self::Duration => return CycleReadout::elapsed(clock, tx.begin, tx.end),
+            _ => return None,
+        };
+        let at = clock.cycle_at(time)?;
+        Some(CycleReadout::Position(at.cycle as i64, at))
+    }
 
     pub(super) fn value<'a>(&self, tx: &'a Transaction) -> CellValue<'a> {
         match self {
-            Self::Label | Self::Attribute(_) => {
-                let key = if let Self::Attribute(key) = self {
-                    key
-                } else {
-                    "vtr.label"
-                };
-                tx.attributes
-                    .iter()
-                    .find(|a| a.key == key)
-                    .map_or(CellValue::Missing, |a| CellValue::Attribute(&a.value))
-            }
+            Self::Label | Self::Attribute(_) | Self::Member { .. } => self
+                .attribute(tx)
+                .map_or(CellValue::Missing, CellValue::Attribute),
             Self::Begin => CellValue::Time(tx.begin),
             Self::End | Self::Duration if tx.status == vtr::Status::Open => CellValue::Missing,
             Self::End => CellValue::Time(tx.end),
@@ -90,6 +188,7 @@ impl TransactionColumn {
             Self::Status => "Status",
             Self::Attributes => "Attributes · preview",
             Self::Attribute(key) => key,
+            Self::Member { name, .. } => name,
         }
     }
     #[must_use]
@@ -101,7 +200,7 @@ impl TransactionColumn {
             Self::Id => 116.0,
             Self::Status => 90.0,
             Self::Attributes => 360.0,
-            Self::Attribute(_) => 160.0,
+            Self::Attribute(_) | Self::Member { .. } => 160.0,
         }
     }
 }
@@ -122,14 +221,38 @@ impl Default for TransactionColumns {
                     (column, visible)
                 })
                 .collect(),
-            order: (0..TransactionColumn::ALL.len()).collect(),
+            order: [
+                TransactionColumn::Label,
+                TransactionColumn::Id,
+                TransactionColumn::Begin,
+                TransactionColumn::End,
+                TransactionColumn::Duration,
+                TransactionColumn::Status,
+                TransactionColumn::Attributes,
+            ]
+            .into_iter()
+            .map(|column| {
+                TransactionColumn::ALL
+                    .iter()
+                    .position(|c| *c == column)
+                    .expect("built-in column")
+            })
+            .collect(),
         }
     }
 }
 
 impl TransactionColumns {
+    pub(super) fn unlabeled() -> Self {
+        let mut columns = Self::default();
+        columns.toggle(TransactionColumn::Label);
+        columns.toggle(TransactionColumn::End);
+        columns
+    }
+
     pub(super) fn logs() -> Self {
         let mut columns = Self::default();
+        columns.order = (0..columns.entries.len()).collect();
         for (_, visible) in &mut columns.entries {
             *visible = false;
         }
@@ -163,6 +286,24 @@ impl TransactionColumns {
             (index, column, *visible)
         })
     }
+    pub(super) fn register(&mut self, column: TransactionColumn) -> bool {
+        let column = column.canonical();
+        if self.entries.iter().any(|(c, _)| *c == column) {
+            return false;
+        }
+        self.insert(column, false);
+        true
+    }
+    fn insert(&mut self, column: TransactionColumn, visible: bool) {
+        let index = self.entries.len();
+        self.entries.push((column, visible));
+        let before = self
+            .order
+            .iter()
+            .position(|&i| self.entries[i].0 == TransactionColumn::Attributes)
+            .unwrap_or(self.order.len());
+        self.order.insert(before, index);
+    }
     fn toggle(&mut self, column: TransactionColumn) -> bool {
         let column = column.canonical();
         if let Some(index) = self.entries.iter().position(|(c, _)| c == &column) {
@@ -171,14 +312,7 @@ impl TransactionColumns {
             }
             self.entries[index].1 = !self.entries[index].1;
         } else {
-            let index = self.entries.len();
-            self.entries.push((column, true));
-            let before = self
-                .order
-                .iter()
-                .position(|&i| self.entries[i].0 == TransactionColumn::Attributes)
-                .unwrap_or(self.order.len());
-            self.order.insert(before, index);
+            self.insert(column, true);
         }
         true
     }
@@ -206,6 +340,11 @@ impl TransactionColumns {
                 .iter()
                 .map(|(column, _)| match column {
                     TransactionColumn::Attribute(key) => key.capacity(),
+                    TransactionColumn::Member { path, name } => {
+                        name.capacity()
+                            + path.capacity() * std::mem::size_of::<String>()
+                            + path.iter().map(String::capacity).sum::<usize>()
+                    }
                     _ => 0,
                 })
                 .sum::<usize>()
@@ -221,8 +360,14 @@ impl TransactionColumns {
                 if i < TransactionColumn::ALL.len() {
                     column == &TransactionColumn::ALL[i]
                 } else {
-                    matches!(column, TransactionColumn::Attribute(key) if key != "vtr.label")
-                        && !self.entries[..i].iter().any(|(c, _)| c == column)
+                    let valid = match column {
+                        TransactionColumn::Attribute(key) => key != "vtr.label",
+                        TransactionColumn::Member { path, name } => {
+                            path.len() >= 2 && path.join(".") == *name
+                        }
+                        _ => false,
+                    };
+                    valid && !self.entries[..i].iter().any(|(c, _)| c == column)
                 }
             })
     }
@@ -246,8 +391,40 @@ impl ColumnSet {
             visible: vec![true; count],
         }
     }
+    #[must_use]
+    pub fn is_visible(&self, index: usize) -> bool {
+        match self {
+            Self::Transactions(columns) => columns
+                .entries
+                .get(index)
+                .is_some_and(|(_, visible)| *visible),
+            Self::Signals { time, visible } => {
+                if index == 0 {
+                    *time
+                } else {
+                    visible.get(index - 1).copied().unwrap_or(false)
+                }
+            }
+        }
+    }
+    pub(super) fn set_visibility(&mut self, shown: &[bool]) {
+        debug_assert_eq!(shown.len(), self.len());
+        debug_assert!(shown.contains(&true));
+        match self {
+            Self::Transactions(columns) => {
+                for ((_, visible), &show) in columns.entries.iter_mut().zip(shown) {
+                    *visible = show;
+                }
+            }
+            Self::Signals { time, visible } => {
+                *time = shown[0];
+                visible.copy_from_slice(&shown[1..]);
+            }
+        }
+    }
+
     /// Source indices of visible columns in display order.
-    pub(super) fn visible_indices(&self) -> impl Iterator<Item = usize> + '_ {
+    pub fn visible_indices(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.len()).filter_map(|position| match self {
             Self::Transactions(columns) => {
                 let index = columns.order[position];

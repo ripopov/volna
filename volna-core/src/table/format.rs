@@ -1,6 +1,6 @@
 //! Table format preferences and adaptation of recorded attributes to shared translators.
 
-use super::columns::{CellValue, attributes};
+use super::columns::{CellValue, TransactionColumn, attributes};
 use crate::data::text::{format_attribute, push_limited, truncate};
 use crate::data::translator::{NumericKind, TableCellStyle, Translated, Translator, Translators};
 use std::sync::Arc;
@@ -105,6 +105,20 @@ pub struct TableFormats {
     pub columns: Vec<Option<String>>,
 }
 
+pub(super) const INTEGER_SHAPE: SignalShape = SignalShape::Vector { width: 64 };
+
+impl TransactionColumn {
+    pub(super) fn shape(
+        &self,
+        generator: &crate::data::loaded_tracks::LoadedGenerator,
+    ) -> Option<SignalShape> {
+        match self {
+            Self::Id => Some(INTEGER_SHAPE),
+            _ => attribute_shape(self.example(generator)?),
+        }
+    }
+}
+
 impl TableFormats {
     #[must_use]
     pub fn new(columns: usize) -> Self {
@@ -151,11 +165,33 @@ impl TableFormats {
             .unwrap_or_else(|| translators.default_for(shape))
     }
 
-    pub(super) fn format_cell(
+    pub(super) fn column<'a>(
+        &'a self,
+        translators: &'a Translators,
+        index: usize,
+    ) -> ColumnFormat<'a> {
+        ColumnFormat {
+            formats: self,
+            translators,
+            index,
+        }
+    }
+}
+
+pub(super) struct ColumnFormat<'a> {
+    formats: &'a TableFormats,
+    translators: &'a Translators,
+    index: usize,
+}
+
+impl ColumnFormat<'_> {
+    pub(super) fn translator(&self, shape: SignalShape) -> Arc<dyn Translator> {
+        self.formats.translator(self.translators, self.index, shape)
+    }
+
+    pub(super) fn cell(
         &self,
-        translators: &Translators,
         value: CellValue<'_>,
-        source_index: usize,
         limit: usize,
         requested: Option<&dyn Translator>,
     ) -> Translated {
@@ -168,19 +204,13 @@ impl TableFormats {
                 volna_trace::data::ValueKind::Normal,
                 limit,
             ),
-            CellValue::Number(value) => self.format_attribute(
-                translators,
-                &AttributeValue::U64(value),
-                source_index,
-                requested,
-                limit,
-            ),
+            CellValue::Number(value) => {
+                self.format_attribute(&AttributeValue::U64(value), requested, limit)
+            }
             CellValue::Text(value) => {
                 Translated::bounded(value, volna_trace::data::ValueKind::Normal, limit)
             }
-            CellValue::Attribute(value) => {
-                self.format_attribute(translators, value, source_index, requested, limit)
-            }
+            CellValue::Attribute(value) => self.format_attribute(value, requested, limit),
             CellValue::Attributes(items) => {
                 let mut text = String::new();
                 let mut attributes = attributes(items).peekable();
@@ -200,13 +230,7 @@ impl TableFormats {
                         }
                     }
                     let remaining = budget.saturating_sub(text.len());
-                    let value = self.format_attribute(
-                        translators,
-                        &attribute.value,
-                        source_index,
-                        requested,
-                        remaining,
-                    );
+                    let value = self.format_attribute(&attribute.value, requested, remaining);
                     cut |= value.truncated;
                     text.push_str(&value.text);
                     if budget.saturating_sub(text.len()) < " · ".len() + 1 {
@@ -228,17 +252,17 @@ impl TableFormats {
 
     fn format_attribute(
         &self,
-        translators: &Translators,
         value: &AttributeValue,
-        column: usize,
         requested: Option<&dyn Translator>,
         limit: usize,
     ) -> Translated {
-        let translator =
-            attribute_shape(value).map(|shape| self.translator(translators, column, shape));
+        let value = value.resolved();
+        let translator = attribute_shape(value).map(|shape| self.translator(shape));
         attribute(value, requested.or(translator.as_deref()), limit)
     }
+}
 
+impl TableFormats {
     pub(super) fn format_signal(
         &self,
         translators: &Translators,
@@ -268,11 +292,12 @@ impl TableFormats {
         limit: usize,
     ) -> FormattedCell {
         let text = self
-            .format_cell(translators, value, source_index, limit, None)
+            .column(translators, source_index)
+            .cell(value, limit, None)
             .text;
         let bitmask = match value {
             CellValue::Number(v) => self
-                .is_bitmask(translators, source_index, SignalShape::Vector { width: 64 })
+                .is_bitmask(translators, source_index, INTEGER_SHAPE)
                 .then(|| CellBitmask::from_u64(v)),
             CellValue::Attribute(a) => attribute_shape(a)
                 .filter(|&shape| self.is_bitmask(translators, source_index, shape))
@@ -319,7 +344,8 @@ impl TableFormats {
         {
             return mask.summary();
         }
-        self.format_cell(translators, value, source_index, limit, Some(translator))
+        self.column(translators, source_index)
+            .cell(value, limit, Some(translator))
             .text
     }
 
@@ -376,7 +402,7 @@ pub struct FormatChoice {
 
 pub(super) fn number_translators(translators: &Translators) -> Vec<Arc<dyn Translator>> {
     translators
-        .applicable(SignalShape::Vector { width: 64 })
+        .applicable(INTEGER_SHAPE)
         .into_iter()
         .filter(|t| {
             matches!(
@@ -390,7 +416,7 @@ pub(super) fn number_translators(translators: &Translators) -> Vec<Arc<dyn Trans
 pub(super) fn attribute_shape(value: &AttributeValue) -> Option<SignalShape> {
     match value {
         AttributeValue::I64(_) | AttributeValue::U64(_) | AttributeValue::Pointer(_) => {
-            Some(SignalShape::Vector { width: 64 })
+            Some(INTEGER_SHAPE)
         }
         AttributeValue::Logic { width, .. } => u32::try_from(*width)
             .ok()
@@ -464,20 +490,13 @@ pub(super) fn attribute(
         }
         _ => unreachable!("translatable attribute"),
     };
-    // Preserve the recorded width when a translator interprets the sign bit.
-    let view = ValueView::Logic(LogicView::ascii(format!("{value:064b}").into_bytes()));
-    let mut result = translator.translate_view(&view, 128);
-    if !translator.prefix().is_empty() {
-        let digits = result.text.trim_start_matches('0');
-        result.text = format!(
-            "{}{}",
-            translator.prefix(),
-            if digits.is_empty() { "0" } else { digits }
-        );
+    let mut text = String::new();
+    translator.write_integer(value, &mut text);
+    Translated {
+        truncated: text.len() > limit,
+        text: truncate(text, limit),
+        kind: volna_trace::data::ValueKind::Normal,
     }
-    result.truncated |= result.text.len() > limit;
-    result.text = truncate(result.text, limit);
-    result
 }
 
 #[cfg(test)]

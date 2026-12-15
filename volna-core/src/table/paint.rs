@@ -2,7 +2,7 @@
 
 use super::format::{BitState, CellBitmask, MAX_BITMASK_BITS};
 use super::layout::CELL_PADDING;
-use super::model::{RowIdentity, TableModel};
+use super::model::TableModel;
 use crate::color::Color;
 use crate::geometry::{Rect, point};
 use crate::icons::IconName;
@@ -120,7 +120,7 @@ pub fn paint(
     scene.fill(layout.header, theme.panel.bg);
     scene.fill(layout.filter_row, theme.panel.bg);
     scene.fill(layout.gutter, theme.panel.bg);
-    scene.fill(layout.status, theme.panel.bg);
+
     for (thumb, hovered) in [
         (layout.vertical_thumb, model.vertical_scrollbar_hovered()),
         (
@@ -243,6 +243,12 @@ pub fn paint(
             );
         }
     });
+    // Reserve the same digit space on every row so bar lengths are comparable.
+    let duration_bar = layout.columns.iter().find_map(|column| {
+        let (maximum, digits) = model.duration_scale(column.source_index)?;
+        let track = column.rect.width() - digit_width * digits as f32 - 3.0 * pad;
+        (track > 24.0 * theme.zoom).then_some((column.source_index, maximum, track))
+    });
     scene.clipped(layout.body, |scene| {
         for row in &model.window.rows {
             let y = layout.body.top() + model.viewport.y_of(row.ordinal, layout.row_height);
@@ -253,6 +259,15 @@ pub fn paint(
                 layout.row_height,
             );
             let selected = model.row_selected(row.ordinal);
+            scene.fill(
+                Rect::from_xywh(
+                    row_rect.left(),
+                    y + layout.row_height - theme.zoom,
+                    row_rect.width(),
+                    theme.zoom,
+                ),
+                theme.border.with_alpha(0.35),
+            );
             if selected {
                 scene.fill(row_rect, theme.selection.bg);
             }
@@ -299,33 +314,40 @@ pub fn paint(
                     } else {
                         theme.editor.text
                     };
+                    if let Some((index, maximum, track)) = duration_bar
+                        && column.source_index == index
+                        && let Some(duration) = row.duration
+                    {
+                        let width = digit_width * cell.text.len() as f32;
+                        let fraction = duration as f32 / maximum as f32;
+                        let bar = |w| {
+                            Rect::from_xywh(
+                                rect.left() + pad,
+                                y + layout.row_height * 0.4,
+                                w,
+                                layout.row_height * 0.2,
+                            )
+                        };
+                        scene.fill(bar(track), theme.panel.text.with_alpha(0.12));
+                        scene.fill(bar(track * fraction), theme.panel.icon_accent);
+                        label(
+                            scene,
+                            Rect::from_xywh(
+                                rect.right() - width - 2.0 * pad,
+                                y,
+                                width + 2.0 * pad,
+                                layout.row_height,
+                            ),
+                            &cell.text,
+                            color,
+                        );
+                        continue;
+                    }
                     label(scene, rect, &cell.text, color);
                 }
             }
         }
     });
-
-    let selected_text = match active {
-        Some(RowIdentity::Transaction(id)) => format!(" · active ID {}", id.0),
-        Some(RowIdentity::SignalTime(time)) => format!(" · active @{time}"),
-        None => String::new(),
-    };
-    label(
-        scene,
-        layout.status,
-        &format!(
-            "{} selected · {}{}{}",
-            model.selection_count(),
-            model.status(),
-            if model.applied_filter_count() > 0 {
-                " (visible rows copied)"
-            } else {
-                ""
-            },
-            selected_text
-        ),
-        theme.panel.text_muted,
-    );
 }
 
 fn fit_title(
