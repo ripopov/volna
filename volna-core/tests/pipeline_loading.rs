@@ -63,6 +63,20 @@ fn frame(app: &mut App, panel: PanelId) {
 }
 
 #[test]
+fn pipeline_that_fits_the_object_limit_can_use_temporary_workspace() {
+    let (mut app, track, budget) = recording();
+    budget.set_object_limit(5 << 20);
+    app.handle(Command::OpenPipeline { track });
+    let panel = app.panels.focused_id();
+    complete_pending(&mut app);
+    frame(&mut app, panel);
+    assert_eq!(
+        app.panels.pipeline(panel).unwrap().row_count(&app.doc),
+        20_000
+    );
+}
+
+#[test]
 fn closing_and_reopening_a_pipeline_leaves_the_budget_for_the_new_panel() {
     let (mut app, track, budget) = recording();
     app.handle(Command::OpenPipeline { track });

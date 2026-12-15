@@ -123,6 +123,17 @@ impl StageGeometry {
     }
 }
 
+struct PendingOwner {
+    id: TransactionRef,
+    begin: u64,
+    end: u64,
+    status: vtr::Status,
+    kind: vtr::SpanKind,
+    parent: Option<TransactionRef>,
+    attributes: Arc<Vec<TransactionAttribute>>,
+    stages: Vec<StageInstance>,
+}
+
 struct Builder<'a> {
     reader: &'a LocalReader,
     request: &'a ProjectionRequest,
@@ -131,7 +142,7 @@ struct Builder<'a> {
     geometry: StageGeometry,
     shapes: HashMap<Shape, u32>,
     labels: HashMap<Option<String>, Arc<Vec<TransactionAttribute>>>,
-    rows: Vec<(Transaction, Vec<StageInstance>)>,
+    rows: Vec<PendingOwner>,
     has_located: bool,
 }
 
@@ -193,15 +204,14 @@ impl<'a> Builder<'a> {
 
     fn push(&mut self, record: &vtr::Record) -> Result<()> {
         self.request.check_active()?;
-        // Charge both the pending row and its final storage before accumulating
-        // geometry. Payloads and child attributes never outlive the reader callback.
+        // The final transaction and index cover the smaller pending owner.
+        // Reserve overlapping buffers separately when packing the sorted rows.
         self.budget.charge(
-            (size_of::<(Transaction, Vec<StageInstance>)>()
-                + size_of::<Transaction>()
+            (size_of::<Transaction>()
                 + size_of::<Range<u32>>()
                 + 2 * size_of::<(TransactionRef, usize, TrackRef)>()
                 + record.events().len() * size_of::<(u64, TransactionRef)>()
-                + record.stages().len() * 2 * size_of::<StageInstance>()) as u64,
+                + record.stages().len() * size_of::<StageInstance>()) as u64,
         )?;
         self.has_located |= !record.child_blocks().is_empty();
         self.geometry.event_owners.extend(
@@ -258,30 +268,24 @@ impl<'a> Builder<'a> {
                 id_low: stage.id as u32,
             });
         }
-        self.rows.push((
-            Transaction {
-                id: TransactionRef(record.id()),
-                generator: self.request.track,
-                begin: start,
-                end: self.time(record.end())?,
-                status: record.status(),
-                kind: record.span_kind(),
-                parent: record.parent().map(TransactionRef),
-                attributes,
-                events: vec![],
-                stages: vec![],
-            },
+        self.rows.push(PendingOwner {
+            id: TransactionRef(record.id()),
+            begin: start,
+            end: self.time(record.end())?,
+            status: record.status(),
+            kind: record.span_kind(),
+            parent: record.parent().map(TransactionRef),
+            attributes,
             stages,
-        ));
+        });
         Ok(())
     }
 
     fn add_located(&mut self, row: usize, stage: &vtr::Record) -> Result<()> {
         self.request.check_active()?;
         let source = stage.generator().context("missing stage source")?;
-        let start = self.rows[row].0.begin;
-        self.budget
-            .charge((2 * size_of::<StageInstance>()) as u64)?;
+        let start = self.rows[row].begin;
+        self.budget.charge(size_of::<StageInstance>() as u64)?;
         let shape = self.shape(Shape {
             id_high: (stage.id() >> 32) as u32,
             name: self.reader.node(vtr::NodeId(source))?.name,
@@ -290,24 +294,28 @@ impl<'a> Builder<'a> {
             begin: self.time(stage.begin())?.wrapping_sub(start),
             end: Some(self.time(stage.end())?.wrapping_sub(start)),
         })?;
-        self.rows[row].1.push(StageInstance {
+        self.rows[row].stages.push(StageInstance {
             shape,
             id_low: stage.id() as u32,
         });
         Ok(())
     }
 
-    fn pack(&mut self, owners: &[Transaction], stages: Vec<Vec<StageInstance>>) -> Result<()> {
+    fn pack(&mut self, budget: Option<&MemoryBudget>) -> Result<()> {
         let geometry = &mut self.geometry;
-        let count = stages.iter().map(Vec::len).sum::<usize>();
+        let count = self.rows.iter().map(|row| row.stages.len()).sum::<usize>();
         u32::try_from(count).context("too many stages in pipeline")?;
+        let _scratch = budget
+            .map(|b| b.reserve((count * size_of::<StageInstance>()) as u64))
+            .transpose()?;
         geometry.instances.try_reserve_exact(count)?;
-        geometry.ranges.try_reserve_exact(owners.len())?;
+        geometry.ranges.try_reserve_exact(self.rows.len())?;
         geometry
             .event_owners
             .par_sort_unstable_by_key(|event| event.0);
         geometry.event_owners.shrink_to_fit();
-        for (owner, mut row) in owners.iter().zip(stages) {
+        for owner in &mut self.rows {
+            let mut row = std::mem::take(&mut owner.stages);
             let first = geometry.instances.len() as u32;
             row.sort_unstable_by_key(|instance| {
                 let shape = &geometry.shapes[instance.shape as usize];
@@ -333,12 +341,31 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(LoadedGenerator, StageGeometry)> {
+    fn finish(mut self, budget: Option<&MemoryBudget>) -> Result<(LoadedGenerator, StageGeometry)> {
         self.request.check_active()?;
         self.rows
-            .par_sort_unstable_by_key(|(tx, _)| (tx.begin, tx.end, tx.id.0));
-        let (transactions, stages): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.rows).into_iter().unzip();
+            .par_sort_unstable_by_key(|tx| (tx.begin, tx.end, tx.id.0));
+        self.pack(budget)?;
+        let scratch = budget
+            .map(|b| b.reserve((self.rows.capacity() * size_of::<PendingOwner>()) as u64))
+            .transpose()?;
+        let transactions: Vec<_> = self
+            .rows
+            .into_iter()
+            .map(|row| Transaction {
+                generator: self.request.track,
+                id: row.id,
+                begin: row.begin,
+                end: row.end,
+                status: row.status,
+                kind: row.kind,
+                parent: row.parent,
+                attributes: row.attributes,
+                events: vec![],
+                stages: vec![],
+            })
+            .collect();
+        drop(scratch);
         let parents = transactions
             .iter()
             .filter_map(|tx| {
@@ -361,7 +388,6 @@ impl<'a> Builder<'a> {
             HashMap::new(),
         )?;
         self.request.check_active()?;
-        self.pack(generator.transactions(), stages)?;
         self.geometry.shapes.shrink_to_fit();
         let labels = self
             .labels
@@ -494,7 +520,7 @@ fn read_stages(
                 .rows
                 .iter()
                 .enumerate()
-                .map(|(i, (tx, _))| (tx.id.0, (source, i as u32))),
+                .map(|(i, tx)| (tx.id.0, (source, i as u32))),
         );
     }
     reader.records(
@@ -568,7 +594,7 @@ pub(super) fn project(
             Ok(builders) => results.par_extend(
                 builders
                     .into_par_iter()
-                    .map(|b| b.and_then(Builder::finish)),
+                    .map(|b| b.and_then(|builder| builder.finish(budget))),
             ),
             Err(error) => results.extend(batch.iter().map(|_| Err(anyhow::anyhow!("{error:#}")))),
         }
