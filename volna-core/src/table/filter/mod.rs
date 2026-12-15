@@ -244,6 +244,7 @@ pub(super) struct Search {
     pub columns: Vec<Column>,
 }
 
+#[derive(Clone)]
 pub(super) struct ClockColumns {
     pub timeline: Arc<ClockTimeline>,
     pub begin: bool,

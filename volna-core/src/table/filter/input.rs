@@ -3,7 +3,6 @@
 use super::{Column, MAX_QUERY_BYTES, Matcher, Missing, Predicate, QueryFormat, number::Number};
 use crate::clock::{ClockTimeline, CycleReadout};
 use crate::data::{
-    loaded_tracks::LoadedGenerator,
     text::{NULL_TEXT, Radix},
     translator::{NumericKind, Translator},
 };
@@ -16,6 +15,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 use volna_trace::data::{
     SignalShape,
+    loaded_tracks::GeneratorRows,
     transactions::{AttributeType, AttributeValue},
     value_view::{LogicView, ValueView},
 };
@@ -24,7 +24,7 @@ impl TransactionColumn {
     // Mixed fields need a radix for integer leaves and decimal parsing for other values.
     pub(in crate::table) fn filter_shape(
         &self,
-        generator: &LoadedGenerator,
+        generator: &GeneratorRows,
     ) -> (Option<SignalShape>, bool) {
         match self.filter_type(generator) {
             AttributeType::I64 | AttributeType::U64 | AttributeType::Pointer => {

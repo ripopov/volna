@@ -1,6 +1,7 @@
 //! Cancellable background filtering and ordering with budgeted immutable row indexes.
 
 use super::sort::{Sort, Source};
+use crate::background::{retire, spawn};
 use crate::table::filter::{Column, ColumnFilter, Program, index::Matches};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -71,8 +72,14 @@ enum RowIndex {
     Filtered(Matches),
 }
 
-pub(in crate::table) struct Order {
+struct Index {
     rows: RowIndex,
+    _reservation: Reservation,
+}
+
+#[derive(Clone)]
+pub(in crate::table) struct Order {
+    index: Arc<Index>,
     pub sort: Option<Sort>,
     pub filters: Vec<(Column, ColumnFilter)>,
     pub search: super::filter::Search,
@@ -80,24 +87,31 @@ pub(in crate::table) struct Order {
     pub clock: Option<super::filter::ClockColumns>,
     pub formats: super::format::TableFormats,
     source: Source,
-    _reservation: Reservation,
 }
 impl Order {
+    pub fn use_generator(&mut self, rows: &Arc<volna_trace::data::loaded_tracks::GeneratorRows>) {
+        if let Source::Generator(old, _) = &mut self.source
+            && !Arc::ptr_eq(old, rows)
+        {
+            retire(std::mem::replace(old, rows.clone()));
+        }
+    }
+
     pub fn len(&self) -> u64 {
-        match &self.rows {
+        match &self.index.rows {
             RowIndex::Sorted(rows) => rows.len() as u64,
             RowIndex::Filtered(rows) => rows.len(),
         }
     }
     pub fn source_row(&self, rank: u64) -> Option<u64> {
-        match &self.rows {
+        match &self.index.rows {
             RowIndex::Sorted(rows) => rows.get(rank),
             RowIndex::Filtered(rows) => rows.source_row(rank),
         }
     }
     pub fn rank(&self, row: u64) -> Option<u64> {
         let Some(sort) = self.sort else {
-            return match &self.rows {
+            return match &self.index.rows {
                 RowIndex::Filtered(rows) => rows.rank(row),
                 RowIndex::Sorted(_) => None,
             };
@@ -196,8 +210,10 @@ impl Job {
                     )
                 };
                 Ok(Order {
-                    rows,
-                    _reservation: reservation,
+                    index: Arc::new(Index {
+                        rows,
+                        _reservation: reservation,
+                    }),
                     sort: query.sort,
                     filters: query.filters,
                     search: query.search,
@@ -242,14 +258,9 @@ impl Drop for Job {
         self.cancel();
         // A completion may already be queued when its panel closes.
         if let Some(result) = self.result.take() {
-            drop(spawn(move || drop(result)));
+            retire(result);
         }
     }
-}
-
-pub(in crate::table) fn retire(order: Arc<Order>) {
-    // Releasing a large index and its source must not run in GPUI's frame callback.
-    drop(spawn(move || drop(order)));
 }
 
 fn checkpoint(stop: &AtomicBool) -> Result<()> {
@@ -313,33 +324,6 @@ fn sift<T>(heap: &mut [T], mut i: usize, less: &impl Fn(&T, &T) -> bool) {
         }
         heap.swap(i, child);
         i = child;
-    }
-}
-
-/// Installs the host's background executor before table queries start.
-/// The executor must run CPU work off the UI thread and retain detached jobs.
-pub fn set_executor(spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send + Sync + 'static) {
-    drop(EXECUTOR.set(Box::new(spawn)));
-}
-
-type Spawn = Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
-static EXECUTOR: std::sync::OnceLock<Spawn> = std::sync::OnceLock::new();
-
-fn spawn(work: impl FnOnce() + Send + 'static) -> anyhow::Result<()> {
-    if let Some(executor) = EXECUTOR.get() {
-        executor(Box::new(work));
-        return Ok(());
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::thread::Builder::new()
-            .name("table-worker".into())
-            .spawn(work)?;
-        Ok(())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        anyhow::bail!("Background executor is unavailable")
     }
 }
 

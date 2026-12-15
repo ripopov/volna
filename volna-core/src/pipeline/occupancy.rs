@@ -838,7 +838,7 @@ mod tests {
             },
             kind: SpanKind::Unspecified,
             parent: None,
-            attributes: vec![],
+            attributes: Default::default(),
             events: vec![],
             stages: spans
                 .iter()
@@ -847,7 +847,7 @@ mod tests {
                     id: TransactionRef(((id + 1) << 32) | i as u64),
                     generator: None,
                     name: "stage".into(),
-                    lane: (i % 2).to_string(),
+                    lane: (i % 2).to_string().into(),
                     begin,
                     end,
                     attributes: vec![],

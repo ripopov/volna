@@ -7,6 +7,7 @@ use anyhow::Context as _;
 use vtr::{NodeData, Reader, SignalKind, SignalValue, trace::SignalData};
 
 use super::history::SignalHistory;
+use super::loaded_tracks::{GeneratorRows, LoadedTrack};
 use super::source::{Generator, Hierarchy, SignalRef, TraceInfo};
 use super::transactions::{SharedValue, TrackRef};
 use super::value::{Bit, SignalShape, WaveValue};
@@ -26,9 +27,54 @@ impl std::ops::Deref for LocalReader {
     }
 }
 
+pub struct TableLoader {
+    reader: Arc<LocalReader>,
+    track: TrackRef,
+    pub(crate) budget: Option<crate::remote::memory::MemoryBudget>,
+}
+
+impl TableLoader {
+    pub fn load(self) -> anyhow::Result<TablePreview> {
+        let mut rows = super::vtr_transactions::load_table(&self.reader, self.track)?;
+        if let Some(budget) = self.budget {
+            rows.reserve_table(&budget)?;
+        }
+        Ok(TablePreview {
+            reader: self.reader,
+            rows: Arc::new(rows),
+        })
+    }
+}
+
+/// Keep upgrades tied to the recording that supplied the immutable owner attributes.
+#[derive(Clone)]
+pub struct TablePreview {
+    reader: Arc<LocalReader>,
+    rows: Arc<GeneratorRows>,
+}
+
+impl TablePreview {
+    #[must_use]
+    pub fn rows(&self) -> &Arc<GeneratorRows> {
+        &self.rows
+    }
+
+    pub fn upgrade(&self) -> anyhow::Result<LoadedTrack> {
+        let mut track = super::vtr_transactions::load_track(
+            &self.reader,
+            self.rows.generator(),
+            Some(&self.rows),
+        )?;
+        if let Some(budget) = self.rows.memory_budget() {
+            track.reserve(&budget)?;
+        }
+        Ok(track)
+    }
+}
+
 pub struct LocalSession {
-    pub(super) reader: Arc<LocalReader>,
-    pub(super) tracks: Vec<super::transactions::Track>,
+    reader: Arc<LocalReader>,
+    tracks: Vec<super::transactions::Track>,
     info: TraceInfo,
     hierarchy: Hierarchy,
     source_bytes: u64,
@@ -582,11 +628,27 @@ impl Session for LocalSession {
             |w| vtr::activity::build(&self.reader, w, options),
         )
     }
-    fn load_track(
-        &self,
-        track: super::transactions::TrackRef,
-    ) -> anyhow::Result<super::loaded_tracks::LoadedTrack> {
-        super::vtr_transactions::load_track(self, track)
+    fn table_loader(&self, track: TrackRef) -> Option<TableLoader> {
+        let source = self.reader.declarations().generators.get(track.0).ok()?;
+        if source.kind != vtr::RecordKind::Transaction
+            || self.reader.completion() != vtr::Completion::Complete
+        {
+            return None;
+        }
+        Some(TableLoader {
+            reader: self.reader.clone(),
+            track,
+            budget: None,
+        })
+    }
+
+    fn load_track(&self, track: TrackRef) -> anyhow::Result<LoadedTrack> {
+        anyhow::ensure!(
+            self.tracks.iter().any(|t| t.id == track),
+            "unknown transaction track {}",
+            track.0
+        );
+        super::vtr_transactions::load_track(&self.reader, track, None)
     }
     fn tracks(&self) -> &[super::transactions::Track] {
         &self.tracks

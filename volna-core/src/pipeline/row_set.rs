@@ -1202,7 +1202,7 @@ mod tests {
                 status: if aborted { Status::Aborted } else { Status::Ok },
                 kind: SpanKind::Unspecified,
                 parent: None,
-                attributes: vec![],
+                attributes: Default::default(),
                 events: vec![],
                 stages: vec![TransactionStage {
                     id: TransactionRef(((u64::from(g) + 1) << 48) | ((id + 1) << 16)),
@@ -1495,7 +1495,7 @@ mod tests {
                 },
                 kind: SpanKind::Unspecified,
                 parent: None,
-                attributes: vec![],
+                attributes: Default::default(),
                 events: vec![],
                 stages: spec
                     .stages
@@ -2443,7 +2443,7 @@ mod tests {
                 status: Status::Ok,
                 kind: SpanKind::Unspecified,
                 parent: None,
-                attributes: vec![],
+                attributes: Default::default(),
                 events: vec![],
                 stages: vec![
                     // Earlier overlay stage sharing the primary stage name "issue".
@@ -2476,7 +2476,7 @@ mod tests {
                 status: Status::Ok,
                 kind: SpanKind::Unspecified,
                 parent: None,
-                attributes: vec![],
+                attributes: Default::default(),
                 events: vec![],
                 stages: vec![TransactionStage {
                     id: TransactionRef(20),

@@ -95,7 +95,7 @@ fn record() -> Transaction {
         status: Status::Ok,
         kind: SpanKind::Unspecified,
         parent: None,
-        attributes: vec![],
+        attributes: Default::default(),
         events: vec![],
         stages: vec![],
     }
@@ -161,8 +161,8 @@ fn recorded_names_are_admitted_before_projection() {
     tx.stages.push(TransactionStage {
         id: TransactionRef(2),
         generator: None,
-        name: "s".repeat(140_000),
-        lane: "l".repeat(140_000),
+        name: "s".repeat(140_000).into(),
+        lane: "l".repeat(140_000).into(),
         begin: 0,
         end: Some(10),
         attributes: vec![],
@@ -170,7 +170,7 @@ fn recorded_names_are_admitted_before_projection() {
     tx.events.push(TransactionEvent {
         id: TransactionRef(3),
         generator: None,
-        name: "e".repeat(140_000),
+        name: "e".repeat(140_000).into(),
         time: 1,
         attributes: vec![],
     });
@@ -188,7 +188,7 @@ fn attribute_keys_and_enums_are_admitted_before_projection() {
         },
     ] {
         let mut tx = record();
-        tx.attributes.push(TransactionAttribute {
+        tx.attributes_mut().push(TransactionAttribute {
             key: "k".repeat(140_000),
             value,
         });
@@ -238,7 +238,7 @@ fn nested_collection_storage_is_admitted() {
         .map(|i| TransactionStage {
             id: TransactionRef(i + 2),
             generator: None,
-            name: String::new(),
+            name: Default::default(),
             lane: "0".into(),
             begin: 0,
             end: Some(10),
@@ -255,7 +255,7 @@ fn nested_collection_storage_is_admitted() {
 fn relation_order_and_captions_use_bounded_storage() {
     use volna_trace::data::loaded_tracks::LoadedRelation;
     let mut tx = record();
-    tx.attributes.push(TransactionAttribute {
+    tx.attributes_mut().push(TransactionAttribute {
         key: "vtr.label".into(),
         value: AttributeValue::Text("caption".repeat(20_000)),
     });

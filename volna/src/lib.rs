@@ -58,7 +58,7 @@ pub fn init_app(cx: &mut App) {
     #[cfg(not(test))]
     {
         let executor = cx.background_executor().clone();
-        volna_core::table::query::set_executor(move |work| {
+        volna_core::background::set_executor(move |work| {
             executor.spawn(async move { work() }).detach();
         });
     }

@@ -15,9 +15,10 @@ use crate::trace::{Rescale, Retime, SlotState, TraceId, TraceSet, TraceSlot, Tra
 use crate::wave::analog::AnalogSummary;
 use crate::wave::timeline::TimeBase;
 use crate::wave::viewport::Viewport;
+use volna_trace::data::loaded_tracks::GeneratorRows;
 use volna_trace::data::transactions::{TrackRef, TransactionRef};
 use volna_trace::data::{Hierarchy, SignalRef};
-use volna_trace::session::{LoadRequest as TraceRequest, OpenSpec, Session};
+use volna_trace::session::{LoadRequest as TraceRequest, OpenSpec, Session, TablePreview};
 
 #[derive(Clone)]
 pub enum TraceState {
@@ -68,7 +69,9 @@ impl Default for Shared {
 }
 
 pub enum Delivered {
-    Track,
+    Track {
+        replaced: Option<Arc<GeneratorRows>>,
+    },
     Summary,
     Sizes,
     Signals(TraceId, volna_trace::session::SignalLoads),
@@ -188,10 +191,36 @@ pub struct Document {
     pub clocks: crate::clock::Clocks,
 }
 
-pub struct TrackLoad {
-    consumers: usize,
+struct TrackLoad {
+    tables: usize,
+    readers: usize,
     request_id: u64,
-    pub state: TrackLoadState,
+    data: TrackData,
+}
+
+enum TrackData {
+    TableLoading,
+    TableReady(TablePreview),
+    TableFailed(String),
+    // Keep an existing table usable while activity loads or if admission fails.
+    Full(TrackLoadState, Option<TablePreview>),
+}
+
+impl TrackData {
+    fn full(&self) -> Option<&TrackLoadState> {
+        match self {
+            Self::Full(state, _) => Some(state),
+            _ => None,
+        }
+    }
+
+    fn preview(&self) -> Option<&TablePreview> {
+        match self {
+            Self::TableReady(rows) => Some(rows),
+            Self::Full(_, preview) => preview.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 pub enum TrackLoadState {
@@ -624,10 +653,6 @@ impl Document {
     }
 
     fn reload_tracks(&mut self, trace: TraceId) {
-        let Some(session) = self.session(trace).cloned() else {
-            return;
-        };
-        let generation = self.traces.get(trace).map_or(0, |s| s.generation);
         let tracks: Vec<Traced<TrackRef>> = self
             .tracks
             .keys()
@@ -635,19 +660,7 @@ impl Document {
             .copied()
             .collect();
         for track in tracks {
-            let Some(request_id) = self.next_track_request_id() else {
-                continue;
-            };
-            let load = self.tracks.get_mut(&track).expect("listed above");
-            load.request_id = request_id;
-            load.state = TrackLoadState::Loading;
-            self.requests.push(LoadRequest::Trace(TraceRequest::Track {
-                tag: trace,
-                generation,
-                request_id,
-                session: Arc::clone(&session),
-                track: track.item,
-            }));
+            self.start_track_load(track);
         }
     }
 
@@ -679,7 +692,9 @@ impl Document {
                 | TraceRequest::Track { tag: t, .. },
             ) => *t != trace,
             LoadRequest::Summary { signal, .. } => signal.trace != trace,
-            LoadRequest::TransactionIndex { track, .. } => track.trace != trace,
+            LoadRequest::Table { track, .. }
+            | LoadRequest::Upgrade { track, .. }
+            | LoadRequest::TransactionIndex { track, .. } => track.trace != trace,
             LoadRequest::Projection { .. }
             | LoadRequest::GroupSummary { .. }
             | LoadRequest::Integral { .. }
@@ -1011,80 +1026,126 @@ impl Document {
     }
 
     pub fn retain_track(&mut self, track: Traced<TrackRef>) -> anyhow::Result<()> {
+        self.retain_generator(track, false)
+    }
+
+    pub(crate) fn retain_table(&mut self, track: Traced<TrackRef>) -> anyhow::Result<()> {
+        self.retain_generator(track, true)
+    }
+
+    fn retain_generator(&mut self, track: Traced<TrackRef>, table: bool) -> anyhow::Result<()> {
         if let Some(load) = self.tracks.get_mut(&track) {
-            load.consumers = load
-                .consumers
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("too many track consumers"))?;
+            if table {
+                load.tables += 1;
+                return Ok(());
+            }
+            load.readers += 1;
+            if load.data.full().is_none() && !self.start_track_load(track) {
+                self.release_track(track);
+                anyhow::bail!("cannot load complete track {}", track.item.0);
+            }
             return Ok(());
         }
-        let slot = self
-            .traces
-            .get(track.trace)
-            .ok_or_else(|| anyhow::anyhow!("trace {} is not open", track.trace))?;
-        let generation = slot.generation;
-        let session = slot
-            .session()
-            .cloned()
+        let session = self
+            .session(track.trace)
             .ok_or_else(|| anyhow::anyhow!("trace {} is not open", track.trace))?;
         anyhow::ensure!(
             session.capabilities().transactions,
             "transactions unsupported"
         );
-        let catalog = session.tracks();
         anyhow::ensure!(
-            catalog.iter().any(|t| t.id == track.item),
+            session.tracks().iter().any(|t| t.id == track.item),
             "unknown transaction track {}",
             track.item.0
         );
-        let ids = [track.item];
-        let resident: Option<Vec<_>> = ids
-            .iter()
-            .map(|id| self.resident_generator(track.with(*id)))
-            .collect();
-        let request_id = self
-            .next_track_request_id()
-            .ok_or_else(|| anyhow::anyhow!("track request identities exhausted"))?;
-        let state = if let Some(generators) = resident {
-            TrackLoadState::Ready(LoadedTrack {
+        let (request_id, data) = if let Some(generator) = self.resident_generator(track) {
+            let loaded = LoadedTrack {
                 track: track.item,
-                generators,
-            })
+                generators: vec![generator],
+            };
+            (0, TrackData::Full(TrackLoadState::Ready(loaded), None))
         } else {
-            self.requests.push(LoadRequest::Trace(TraceRequest::Track {
-                tag: track.trace,
-                generation,
-                request_id,
-                session,
-                track: track.item,
-            }));
-            TrackLoadState::Loading
+            self.queue_track_load(track, table)
+                .ok_or_else(|| anyhow::anyhow!("cannot load track {}", track.item.0))?
         };
         self.tracks.insert(
             track,
             TrackLoad {
-                consumers: 1,
+                tables: usize::from(table),
+                readers: usize::from(!table),
                 request_id,
-                state,
+                data,
             },
         );
         Ok(())
     }
 
-    pub fn resident_generators(
-        &self,
-        trace: TraceId,
-    ) -> impl Iterator<Item = &Arc<LoadedGenerator>> {
-        let mut seen = std::collections::HashSet::new();
+    fn start_track_load(&mut self, track: Traced<TrackRef>) -> bool {
+        let table_only = self.tracks[&track].readers == 0;
+        let Some((request_id, data)) = self.queue_track_load(track, table_only) else {
+            return false;
+        };
+        let load = self.tracks.get_mut(&track).expect("retained track");
+        load.request_id = request_id;
+        load.data = data;
+        true
+    }
+
+    fn queue_track_load(
+        &mut self,
+        track: Traced<TrackRef>,
+        table: bool,
+    ) -> Option<(u64, TrackData)> {
+        let slot = self.traces.get(track.trace)?;
+        let session = slot.session()?.clone();
+        let generation = slot.generation;
+        let identity = slot.placement().is_identity();
+        let request_id = self.next_track_request_id()?;
+        if table
+            && identity
+            && let Some(loader) = session.table_loader(track.item)
+        {
+            self.requests.push(LoadRequest::Table {
+                track,
+                generation,
+                request_id,
+                loader,
+            });
+            return Some((request_id, TrackData::TableLoading));
+        }
+        let previous = self.tracks.get(&track).map(|load| &load.data);
+        if matches!(previous, Some(TrackData::TableLoading)) {
+            self.requests
+                .retain(|r| !matches!(r, LoadRequest::Table {track: id,..} if *id == track));
+        }
+        let preview = previous
+            .filter(|_| identity)
+            .and_then(TrackData::preview)
+            .cloned();
+        self.requests.push(match &preview {
+            Some(table) => LoadRequest::Upgrade {
+                track,
+                generation,
+                request_id,
+                preview: table.clone(),
+            },
+            None => LoadRequest::Trace(TraceRequest::Track {
+                tag: track.trace,
+                generation,
+                request_id,
+                session,
+                track: track.item,
+            }),
+        });
+        let data = TrackData::Full(TrackLoadState::Loading, preview);
+        Some((request_id, data))
+    }
+
+    pub fn resident_rows(&self, trace: TraceId) -> impl Iterator<Item = &Arc<GeneratorRows>> {
         self.tracks
-            .iter()
-            .filter(move |(track, _)| track.trace == trace)
-            .filter_map(|(_, load)| match &load.state {
-                TrackLoadState::Ready(data) => Some(data.generators.iter()),
-                _ => None,
-            })
-            .flatten()
-            .filter(move |g| seen.insert(g.generator()))
+            .keys()
+            .filter(move |track| track.trace == trace)
+            .filter_map(|&track| self.table_rows(track)?.ok())
     }
 
     #[must_use]
@@ -1092,8 +1153,8 @@ impl Document {
         self.tracks
             .iter()
             .filter(|(track, _)| track.trace == id.trace)
-            .find_map(|(_, load)| match &load.state {
-                TrackLoadState::Ready(data) => data
+            .find_map(|(_, load)| match load.data.full() {
+                Some(TrackLoadState::Ready(data)) => data
                     .generators
                     .iter()
                     .find(|g| g.generator() == id.item)
@@ -1110,51 +1171,80 @@ impl Document {
 
     #[must_use]
     pub fn track(&self, track: Traced<TrackRef>) -> Option<&TrackLoadState> {
-        self.tracks.get(&track).map(|load| &load.state)
+        self.tracks.get(&track)?.data.full()
+    }
+
+    pub(crate) fn table_rows(
+        &self,
+        track: Traced<TrackRef>,
+    ) -> Option<Result<&Arc<GeneratorRows>, &str>> {
+        let data = &self.tracks.get(&track)?.data;
+        if let Some(table) = data.preview() {
+            return Some(Ok(table.rows()));
+        }
+        match data {
+            TrackData::TableFailed(error) | TrackData::Full(TrackLoadState::Failed(error), _) => {
+                Some(Err(error))
+            }
+            TrackData::Full(TrackLoadState::Ready(loaded), _) => Some(
+                loaded
+                    .generators
+                    .iter()
+                    .find(|g| g.generator() == track.item)
+                    .map(|g| g.rows())
+                    .ok_or("missing generator"),
+            ),
+            _ => None,
+        }
     }
 
     pub fn release_track(&mut self, track: Traced<TrackRef>) {
+        self.release_generator(track, false);
+    }
+
+    pub(crate) fn release_table(&mut self, track: Traced<TrackRef>) {
+        self.release_generator(track, true);
+    }
+
+    fn release_generator(&mut self, track: Traced<TrackRef>, table: bool) {
         let Some(load) = self.tracks.get_mut(&track) else {
             return;
         };
-        load.consumers -= 1;
-        if load.consumers == 0 {
-            self.tracks.remove(&track);
-            self.requests.retain(|r| {
-                !matches!(r, LoadRequest::Trace(TraceRequest::Track { tag: trace, track: id, .. })
-                    if *trace == track.trace && *id == track.item)
-            });
+        if table {
+            load.tables -= 1;
+            if load.tables == 0
+                && let TrackData::Full(_, preview) = &mut load.data
+            {
+                *preview = None;
+            }
+        } else {
+            load.readers -= 1;
         }
+        if load.tables == 0 && load.readers == 0 {
+            self.tracks.remove(&track);
+        } else if load.readers == 0
+            && let TrackData::Full(_, Some(rows)) = &load.data
+        {
+            load.data = TrackData::TableReady(rows.clone());
+        } else {
+            return;
+        }
+        self.requests.retain(|request| match request {
+            LoadRequest::Table { track: id, .. } | LoadRequest::Upgrade { track: id, .. } => {
+                *id != track
+            }
+            LoadRequest::Trace(TraceRequest::Track { tag, track: id, .. }) => {
+                *tag != track.trace || *id != track.item
+            }
+            _ => true,
+        });
     }
 
     pub fn retry_track(&mut self, track: Traced<TrackRef>) -> bool {
-        let Some(slot) = self.traces.get(track.trace) else {
-            return false;
-        };
-        let generation = slot.generation;
-        let Some(session) = slot.session().cloned() else {
-            return false;
-        };
-        let Some(load) = self.tracks.get_mut(&track) else {
-            return false;
-        };
-        if !matches!(load.state, TrackLoadState::Failed(_)) {
-            return false;
-        }
-        let Some(request_id) = self.next_track_request_id() else {
-            return false;
-        };
-        let load = self.tracks.get_mut(&track).expect("checked above");
-        load.request_id = request_id;
-        load.state = TrackLoadState::Loading;
-        self.requests.push(LoadRequest::Trace(TraceRequest::Track {
-            tag: track.trace,
-            generation,
-            request_id,
-            session,
-            track: track.item,
-        }));
-        true
+        matches!(
+            self.tracks.get(&track).map(|load| &load.data),
+            Some(TrackData::TableFailed(_) | TrackData::Full(TrackLoadState::Failed(_), _))
+        ) && self.start_track_load(track)
     }
 
     pub fn request_signal(&mut self, signal: Traced<SignalRef>) -> bool {
@@ -1234,7 +1324,11 @@ impl Document {
                 .tracks
                 .get(&Traced::new(trace, track))
                 .is_some_and(|load| {
-                    load.request_id == request_id && matches!(load.state, TrackLoadState::Loading)
+                    load.request_id == request_id
+                        && matches!(
+                            load.data,
+                            TrackData::TableLoading | TrackData::Full(TrackLoadState::Loading, _)
+                        )
                 })
     }
 
@@ -1254,6 +1348,28 @@ impl Document {
             | LoadResult::ActivityBuilt { .. }
             | LoadResult::ActivityCounter { .. }
             | LoadResult::Activity { .. } => None,
+            LoadResult::Table {
+                track,
+                generation,
+                request_id,
+                result,
+            } => {
+                if !self.wants_track_request(track.trace, generation, request_id, track.item) {
+                    if let Ok(data) = result {
+                        crate::background::retire(data);
+                    }
+                    return None;
+                }
+                let load = self.tracks.get_mut(&track)?;
+                load.data = match result {
+                    Ok(table) if table.rows().generator() == track.item => {
+                        TrackData::TableReady(table)
+                    }
+                    Ok(_) => TrackData::TableFailed("table identity mismatch".into()),
+                    Err(error) => TrackData::TableFailed(format!("{error:#}")),
+                };
+                Some(Delivered::Track { replaced: None })
+            }
             LoadResult::Track {
                 trace,
                 generation,
@@ -1262,6 +1378,9 @@ impl Document {
                 result,
             } => {
                 if !self.wants_track_request(trace, generation, request_id, track) {
+                    if let Ok(data) = result {
+                        crate::background::retire(data);
+                    }
                     return None;
                 }
                 let placement = self.traces.get(trace)?.placement();
@@ -1293,8 +1412,17 @@ impl Document {
                         },
                     );
                 }
-                self.tracks.get_mut(&track).expect("selected track").state = state;
-                Some(Delivered::Track)
+                let load = self.tracks.get_mut(&track).expect("selected track");
+                let TrackData::Full(current, preview) = &mut load.data else {
+                    return None;
+                };
+                let replaced = if matches!(state, TrackLoadState::Ready(_)) {
+                    preview.take().map(|table| table.rows().clone())
+                } else {
+                    None
+                };
+                *current = state;
+                Some(Delivered::Track { replaced })
             }
             LoadResult::Signals {
                 trace,

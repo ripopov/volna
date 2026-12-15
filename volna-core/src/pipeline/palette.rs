@@ -163,7 +163,7 @@ mod tests {
                 status: Status::Unset,
                 kind: SpanKind::Unspecified,
                 parent: None,
-                attributes: vec![],
+                attributes: Default::default(),
                 events: vec![],
                 stages: stages
                     .iter()

@@ -2,6 +2,7 @@
 
 pub mod analysis;
 pub mod app;
+pub mod background;
 pub mod clock;
 pub mod color;
 pub mod computed;

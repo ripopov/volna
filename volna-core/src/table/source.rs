@@ -1,9 +1,9 @@
 //! Durable table declarations and immutable loaded row storage.
 
-use crate::data::loaded_tracks::LoadedGenerator;
 use crate::pipeline::TrackSource;
 use crate::trace::{TraceId, Traced};
 use std::sync::Arc;
+use volna_trace::data::loaded_tracks::GeneratorRows;
 use volna_trace::data::source::Lookup;
 use volna_trace::data::transactions::TrackRef;
 use volna_trace::data::{Hierarchy, SignalHistory, SignalRef, VarId};
@@ -12,7 +12,7 @@ use volna_trace::remote::memory::Reservation;
 #[derive(Clone)]
 pub(super) enum Rows {
     None,
-    Generator(Arc<LoadedGenerator>),
+    Generator(Arc<GeneratorRows>),
     Signals {
         histories: Vec<Arc<dyn SignalHistory>>,
         axis: Option<Arc<[u64]>>,

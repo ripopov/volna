@@ -188,7 +188,8 @@ mod tests {
                         key: "log.message".into(),
                         value: AttributeValue::Text(format!("packet {} café", id % 17)),
                     },
-                ],
+                ]
+                .into(),
                 events: vec![],
                 stages: vec![],
             })
@@ -267,7 +268,7 @@ mod tests {
 
         let mut record = loaded.transactions()[0].clone();
         record
-            .attributes
+            .attributes_mut()
             .iter_mut()
             .find(|a| a.key == "log.message")
             .unwrap()

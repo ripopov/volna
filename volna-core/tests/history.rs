@@ -703,7 +703,7 @@ impl Driver {
         let Some(generator) = self
             .app
             .doc
-            .resident_generators(TraceId::A)
+            .resident_rows(TraceId::A)
             .min_by_key(|g| g.generator().0)
             .cloned()
         else {
@@ -1441,35 +1441,23 @@ fn markers_rulers_titles_columns_and_pins_round_trip() {
     assert_eq!(columns(&app), before);
 
     complete_pending(&mut app);
-    let track = app
-        .doc
-        .hierarchy(TraceId::A)
-        .unwrap()
-        .member_track(generator)
-        .unwrap();
-    let generator = app.doc.resident_generator(a(track)).unwrap();
-    let [first, second] = [&generator.transactions()[0], &generator.transactions()[1]];
-    let select = |app: &mut App, tx: &volna_trace::data::transactions::Transaction| {
-        app.handle(Command::SelectTransaction {
-            panel: table,
-            track: a(tx.generator),
-            id: tx.id,
-            cursor: None,
-        });
-    };
-    select(&mut app, first);
+    app.handle(Command::Table(table, TableCommand::Select(0)));
+    let first = app.doc.selection().unwrap().id;
     app.handle(Command::ShowTransaction { from: table });
+    complete_pending(&mut app);
     let tx = app.panels.focused_id();
     app.handle(Command::Transaction(tx, TransactionCommand::Pin(true)));
     assert_eq!(app.undo_label(), Some("Pin transaction"));
     app.handle(Command::Transaction(tx, TransactionCommand::Pin(false)));
-    select(&mut app, second);
+    app.handle(Command::Table(table, TableCommand::Select(1)));
+    let second = app.doc.selection().unwrap().id;
+    assert_ne!(first, second);
     let shown = |app: &App| app.panels.transaction(tx).unwrap().shown().unwrap().id;
-    assert_eq!(shown(&app), second.id, "unpinned, it follows");
+    assert_eq!(shown(&app), second, "unpinned, it follows");
     app.handle(Command::Undo);
     let model = app.panels.transaction(tx).unwrap();
     assert!(model.pinned());
-    assert_eq!(shown(&app), first.id, "pinned on the record it froze");
+    assert_eq!(shown(&app), first, "pinned on the record it froze");
     app.handle(Command::Transaction(
         tx,
         TransactionCommand::Radix("addr".into()),

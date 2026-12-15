@@ -17,7 +17,7 @@ fn prepare(distinct_lanes: bool) {
         status: Status::Ok,
         kind: SpanKind::Unspecified,
         parent: None,
-        attributes: vec![],
+        attributes: Default::default(),
         events: vec![],
         stages: (0..COUNT)
             .map(|i| TransactionStage {
@@ -26,10 +26,10 @@ fn prepare(distinct_lanes: bool) {
                 name: if distinct_lanes {
                     "stage".into()
                 } else {
-                    format!("stage-{i}")
+                    format!("stage-{i}").into()
                 },
                 lane: if distinct_lanes {
-                    format!("lane-{i}")
+                    format!("lane-{i}").into()
                 } else {
                     "0".into()
                 },

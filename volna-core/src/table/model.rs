@@ -16,15 +16,15 @@ use super::layout::{
 };
 use super::selection::{RowOrder, RowSelection, SelectionMode};
 use super::source::{Rows, TableSource};
-use crate::data::loaded_tracks::LoadedGenerator;
 use crate::data::translator::{TableCellStyle, Translated, Translator, Translators};
-use crate::document::{Document, TrackLoadState};
+use crate::document::Document;
 use crate::geometry::{MouseButton, Point, Rect};
 use crate::nav::{Link, NavState};
 use crate::scene::{FontRole, TextMeasure};
 use crate::theme::Theme;
 use crate::trace::Traced;
 use crate::wave::model::PointerEvent;
+use volna_trace::data::loaded_tracks::GeneratorRows;
 use volna_trace::data::transactions::{AttributeType, Transaction, TransactionRef};
 use volna_trace::data::{SignalHistory, SignalRef};
 use volna_trace::remote::memory::{MemoryBudget, Reservation};
@@ -391,7 +391,7 @@ impl TableModel {
                     self.state = TableState::Unavailable;
                     return Ok(());
                 };
-                doc.retain_track(track)?;
+                doc.retain_table(track)?;
                 self.refresh(doc);
             }
             TableSource::Signals(sources) => {
@@ -425,7 +425,7 @@ impl TableModel {
         if let TableSource::Generator(source) = &self.source
             && let Some(track) = source.track()
         {
-            doc.release_track(track);
+            doc.release_table(track);
         }
         self.attached = false;
         self.rows = Rows::None;
@@ -466,6 +466,29 @@ impl TableModel {
         if self.attached && self.signal_demand().any(|wanted| wanted == signal) {
             self.signal_results.insert(signal, result);
         }
+    }
+
+    pub(crate) fn upgrade(&mut self, doc: &Document, previous: &Arc<GeneratorRows>) {
+        if !self
+            .loaded_generator()
+            .is_some_and(|rows| Arc::ptr_eq(rows, previous))
+        {
+            return;
+        }
+        let Some(Ok(rows)) = self
+            .source
+            .generator_track()
+            .and_then(|track| doc.table_rows(track))
+        else {
+            return;
+        };
+        // Full activity adds children to the same immutable owner rows. Keep
+        // source ordinals, prepared cells and indexes, including selection ranges.
+        if let Some(order) = &mut self.query_order {
+            Arc::make_mut(order).use_generator(rows);
+        }
+        self.selection.use_generator(rows);
+        self.rows = Rows::Generator(rows.clone());
     }
 
     pub fn refresh(&mut self, doc: &Document) {
@@ -537,29 +560,20 @@ impl TableModel {
                     self.state = TableState::Unavailable;
                     return;
                 };
-                match doc.track(track) {
-                    Some(TrackLoadState::Loading) => self.state = TableState::Loading,
-                    Some(TrackLoadState::Failed(error)) => {
-                        self.state = TableState::Failed(error.clone());
-                    }
-                    Some(TrackLoadState::Ready(loaded)) => {
-                        let Some(generator) = loaded
-                            .generators
-                            .iter()
-                            .find(|g| g.generator() == track.item)
-                            .cloned()
-                        else {
-                            self.state = TableState::Unavailable;
-                            return;
-                        };
+                match doc.table_rows(track) {
+                    None => self.state = TableState::Loading,
+                    Some(Err(error)) => self.state = TableState::Failed(error.to_owned()),
+                    Some(Ok(generator)) => {
                         if let Rows::Generator(previous) = &self.rows {
-                            if Arc::ptr_eq(previous, &generator) {
+                            if Arc::ptr_eq(previous, generator) {
                                 return;
                             }
+                            let sort = self.sort_requested;
                             self.reset_query();
+                            self.sort_requested = sort;
                         }
                         let empty = generator.transactions().is_empty();
-                        self.set_generator(generator);
+                        self.set_generator(generator.clone());
                         if self.preset == ColumnPreset::AwaitingCatalogue {
                             self.keep_columns();
                             if self.unlabeled() {
@@ -576,7 +590,6 @@ impl TableModel {
                         };
                         self.invalidate_window();
                     }
-                    None => self.state = TableState::Unavailable,
                 }
             }
             TableSource::Signals(sources) => {
@@ -802,7 +815,7 @@ impl TableModel {
         self.invalidate_query();
         self.sort_requested = None;
         if let Some(order) = self.query_order.take() {
-            super::query::retire(order);
+            crate::background::retire(order);
             self.invalidate_window();
         }
     }
@@ -902,7 +915,7 @@ impl TableModel {
         }
     }
 
-    fn set_generator(&mut self, generator: Arc<LoadedGenerator>) {
+    fn set_generator(&mut self, generator: Arc<GeneratorRows>) {
         const SAMPLE_ROWS: usize = 64;
         const MAX_LABEL_CHARS: usize = 60;
         // Sample source order once so scrolling and filtering never move the column edges.
@@ -1239,9 +1252,12 @@ impl TableModel {
             changed = true;
             if !cancelled {
                 match result {
-                    Ok(order) => {
+                    Ok(mut order) => {
+                        if let Some(rows) = self.loaded_generator() {
+                            order.use_generator(rows);
+                        }
                         if let Some(old) = self.query_order.replace(Arc::new(order)) {
-                            super::query::retire(old);
+                            crate::background::retire(old);
                         }
                         if let Some(rank) = self.active_ordinal() {
                             self.viewport.reveal(
@@ -1256,7 +1272,7 @@ impl TableModel {
                     Err(error) => self.query_error = Some(format!("{error:#}")),
                 }
             } else if let Ok(order) = result {
-                super::query::retire(Arc::new(order));
+                crate::background::retire(order);
             }
         }
         if self.query_job.is_none() && self.querying() {
@@ -1807,7 +1823,7 @@ impl TableModel {
     }
 
     #[must_use]
-    pub fn loaded_generator(&self) -> Option<&Arc<LoadedGenerator>> {
+    pub fn loaded_generator(&self) -> Option<&Arc<GeneratorRows>> {
         match &self.rows {
             Rows::Generator(generator) => Some(generator),
             _ => None,
@@ -3128,7 +3144,7 @@ impl TableModel {
 impl Drop for TableModel {
     fn drop(&mut self) {
         if let Some(order) = self.query_order.take() {
-            super::query::retire(order);
+            crate::background::retire(order);
         }
     }
 }
@@ -3462,14 +3478,15 @@ mod tests {
                     key: "addr".into(),
                     value: AttributeValue::U64(0x80),
                 },
-            ],
+            ]
+            .into(),
             events: vec![],
             stages: vec![],
         }
     }
 
     fn generator_model(records: Vec<Transaction>) -> TableModel {
-        let generator = LoadedGenerator::new(
+        let generator = crate::data::loaded_tracks::LoadedGenerator::new(
             volna_trace::data::transactions::TrackRef(7),
             records,
             HashMap::new(),
@@ -3485,7 +3502,7 @@ mod tests {
             MemoryBudget::new(16 * 1024 * 1024),
             Translators::builtin(),
         );
-        model.set_generator(Arc::new(generator));
+        model.set_generator(generator.rows().clone());
         model.state = TableState::Ready;
         model
     }
@@ -3515,7 +3532,7 @@ mod tests {
     fn picker_examples_use_the_table_radix_and_inspection_keeps_missing_values() {
         let first = transaction(1, 0, "idle");
         let mut second = transaction(2, 1, "transfer");
-        second.attributes.push(TransactionAttribute {
+        second.attributes_mut().push(TransactionAttribute {
             key: "request".into(),
             value: AttributeValue::Map(vec![("size".into(), AttributeValue::U64(16))]),
         });
@@ -3580,14 +3597,14 @@ mod tests {
             .enumerate()
             .map(|(i, operation)| {
                 let mut record = transaction(i as u64 + 1, i as u64, "request");
-                record.attributes.push(TransactionAttribute {
+                record.attributes_mut().push(TransactionAttribute {
                     key: "payload.request".into(),
                     value: AttributeValue::Map(vec![(
                         "op".into(),
                         AttributeValue::Text(operation.into()),
                     )]),
                 });
-                record.attributes.push(TransactionAttribute {
+                record.attributes_mut().push(TransactionAttribute {
                     key: "payload.request.op".into(),
                     value: AttributeValue::Text("unrelated".into()),
                 });
@@ -3658,7 +3675,7 @@ mod tests {
         let transfer = |id, src: &str, dst: &str| {
             let mut row = transaction(id, id * 10, "transfer");
             for (key, value) in [("src", src), ("dst", dst)] {
-                row.attributes.push(TransactionAttribute {
+                row.attributes_mut().push(TransactionAttribute {
                     key: key.into(),
                     value: AttributeValue::Text(value.into()),
                 });
@@ -3771,9 +3788,9 @@ mod tests {
     #[test]
     fn search_finds_displayed_null_but_skips_absent_attributes() {
         let mut absent = transaction(1, 10, "transfer");
-        absent.attributes.truncate(1);
+        absent.attributes_mut().truncate(1);
         let mut explicit = transaction(2, 20, "transfer");
-        explicit.attributes[1].value = AttributeValue::Null;
+        explicit.attributes_mut()[1].value = AttributeValue::Null;
         let mut table = generator_model(vec![absent, explicit]);
         let mut doc = Document::new();
         let panel = crate::panels::PanelId(1);
@@ -3985,7 +4002,7 @@ mod tests {
     fn nested_fields_are_searchable_inside_their_column() {
         use crate::table::filter::FilterMode;
         let mut row = transaction(1, 1, "read");
-        row.attributes[1].value =
+        row.attributes_mut()[1].value =
             AttributeValue::Map(vec![("size".into(), AttributeValue::U64(16))]);
         let mut table = generator_model(vec![row]);
         table.edit_columns(|c| c.toggle_transaction(TransactionColumn::Attribute("addr".into())));
@@ -4031,7 +4048,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, value)| {
                     let mut row = transaction(i as u64 + 1, i as u64, "row");
-                    row.attributes[1].value = value;
+                    row.attributes_mut()[1].value = value;
                     row
                 })
                 .collect(),
@@ -4060,8 +4077,8 @@ mod tests {
     #[test]
     fn exact_byte_filter_distinguishes_equal_length_values() {
         let mut rows = vec![transaction(1, 1, "row"), transaction(2, 2, "row")];
-        rows[0].attributes[1].value = AttributeValue::Bytes(vec![0, 0xfe]);
-        rows[1].attributes[1].value = AttributeValue::Bytes(vec![0, 0xff]);
+        rows[0].attributes_mut()[1].value = AttributeValue::Bytes(vec![0, 0xfe]);
+        rows[1].attributes_mut()[1].value = AttributeValue::Bytes(vec![0, 0xff]);
         let mut table = generator_model(rows);
         table.edit_columns(|c| c.toggle_transaction(TransactionColumn::Attribute("addr".into())));
         for row in 0..2 {
@@ -4089,7 +4106,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, v)| {
                     let mut row = transaction(i as u64 + 1, i as u64, "row");
-                    row.attributes[1].value = AttributeValue::F64(v);
+                    row.attributes_mut()[1].value = AttributeValue::F64(v);
                     row
                 })
                 .collect(),
@@ -4164,8 +4181,8 @@ mod tests {
     fn search_tracks_visible_fields_and_cell_filters_keep_exact_raw_values() {
         let mut a = transaction(1, 10, "read");
         let mut b = transaction(2, 20, "read");
-        a.attributes[1].value = AttributeValue::U64(u64::MAX);
-        b.attributes[1].value = AttributeValue::U64(u64::MAX - 1);
+        a.attributes_mut()[1].value = AttributeValue::U64(u64::MAX);
+        b.attributes_mut()[1].value = AttributeValue::U64(u64::MAX - 1);
         let mut table = generator_model(vec![a, b]);
         let mut doc = Document::new();
         let panel = crate::panels::PanelId(1);
@@ -4240,7 +4257,7 @@ mod tests {
                 status: Status::Ok,
                 kind: SpanKind::Producer,
                 parent: None,
-                attributes: vec![],
+                attributes: Default::default(),
                 events: vec![],
                 stages: vec![],
             })
@@ -4277,9 +4294,9 @@ mod tests {
                 )
             })
             .collect();
-        records[19].attributes[1].value =
+        records[19].attributes_mut()[1].value =
             AttributeValue::shared(AttributeValue::U64(9_007_199_254_740_993));
-        records[21].attributes[1].value =
+        records[21].attributes_mut()[1].value =
             AttributeValue::shared(AttributeValue::U64(9_007_199_254_740_992));
         let mut model = generator_model(records);
         model.edit_columns(|c| c.toggle_transaction(TransactionColumn::Attribute("addr".into())));
@@ -4326,10 +4343,10 @@ mod tests {
     fn aggregate_missing_filters_do_not_treat_null_leaves_as_missing_columns() {
         use super::super::filter::{ColumnFilter, FilterMode, Missing};
         let mut records: Vec<_> = (1..=4).map(|i| transaction(i, i, "row")).collect();
-        records[0].attributes.truncate(1);
-        records[1].attributes[1].value = AttributeValue::List(vec![AttributeValue::Null]);
-        records[2].attributes[1].value = AttributeValue::Null;
-        records[3].attributes[1].value =
+        records[0].attributes_mut().truncate(1);
+        records[1].attributes_mut()[1].value = AttributeValue::List(vec![AttributeValue::Null]);
+        records[2].attributes_mut()[1].value = AttributeValue::Null;
+        records[3].attributes_mut()[1].value =
             AttributeValue::Map(vec![("nested".into(), AttributeValue::Null)]);
         let mut model = generator_model(records);
         let mut doc = Document::new();
@@ -4717,12 +4734,12 @@ mod tests {
     #[test]
     fn bitmask_format_paints_aligned_bits_preserves_copy_and_fits_width() {
         let mut t0 = transaction(1, 10, "v_add_f32");
-        t0.attributes.push(TransactionAttribute {
+        t0.attributes_mut().push(TransactionAttribute {
             key: "exec_mask".into(),
             value: AttributeValue::U64(0xffff_ffff_ffff_fffe),
         });
         let mut t1 = transaction(2, 20, "s_cbranch_execz");
-        t1.attributes.push(TransactionAttribute {
+        t1.attributes_mut().push(TransactionAttribute {
             key: "exec_mask".into(),
             value: AttributeValue::U64(0x0003_fff0),
         });
@@ -4911,7 +4928,7 @@ mod tests {
     fn copying_an_instruction_preserves_visible_columns_order_and_full_values() {
         let label = format!("addi {}", "operand".repeat(100));
         let mut instruction = transaction(1, 10, &label);
-        instruction.attributes[1].key = "pc".into();
+        instruction.attributes_mut()[1].key = "pc".into();
         let mut model = generator_model(vec![instruction]);
         let mut doc = Document::new();
         let panel = crate::panels::PanelId(1);
@@ -4977,7 +4994,7 @@ mod tests {
     #[test]
     fn copying_an_oversized_numeric_attribute_rejects_shortened_translations() {
         let mut record = transaction(1, 10, "wide");
-        record.attributes[1].value = AttributeValue::Logic {
+        record.attributes_mut()[1].value = AttributeValue::Logic {
             width: 300_000,
             states: 2,
             data: vec![0xff; 37_500],
@@ -5123,10 +5140,10 @@ mod tests {
         let mut records = (1..=4)
             .map(|i| transaction(i, i, "row"))
             .collect::<Vec<_>>();
-        records[0].attributes[1].value = AttributeValue::U64(u64::MAX);
-        records[1].attributes[1].value = AttributeValue::U64(u64::MAX - 1);
-        records[2].attributes.pop();
-        records[3].attributes[1].value = AttributeValue::Null;
+        records[0].attributes_mut()[1].value = AttributeValue::U64(u64::MAX);
+        records[1].attributes_mut()[1].value = AttributeValue::U64(u64::MAX - 1);
+        records[2].attributes_mut().pop();
+        records[3].attributes_mut()[1].value = AttributeValue::Null;
         let mut model = generator_model(records);
         let attribute = TransactionColumn::Attribute("addr".into());
         assert!(model.edit_columns(|c| c.toggle_transaction(attribute.clone())));
@@ -5435,7 +5452,7 @@ mod tests {
         ]) {
             record.end = record.begin + duration;
             record.status = status;
-            record.attributes[1].value = AttributeValue::U64(address);
+            record.attributes_mut()[1].value = AttributeValue::U64(address);
         }
         let mut model = generator_model(records);
         for (column, expected) in [
@@ -5583,7 +5600,7 @@ mod tests {
 
         let key = "gpu.ενεργές_μονάδες".repeat(8);
         let mut record = transaction(1, 0, "row");
-        record.attributes[1].key = key.clone();
+        record.attributes_mut()[1].key = key.clone();
         let mut model = generator_model(vec![record]);
         model.edit_columns(|c| c.toggle_transaction(TransactionColumn::Attribute(key.clone())));
         model.edit_columns(|c| c.move_transaction(7, Some(0)));
@@ -5875,7 +5892,7 @@ mod tests {
     fn widening_attributes_rebuilds_preview_and_keeps_unicode_and_rows_bounded() {
         let mut record = transaction(1, 0, "hidden label");
         record
-            .attributes
+            .attributes_mut()
             .extend((0..20).map(|index| TransactionAttribute {
                 key: format!("field{index}"),
                 value: AttributeValue::Text("α".repeat(20)),
@@ -5906,7 +5923,7 @@ mod tests {
         assert!(model.window.bytes <= PANEL_BYTES as usize / 2);
 
         let mut record = transaction(1, 0, "row");
-        record.attributes[1].key = "α".repeat(1000);
+        record.attributes_mut()[1].key = "α".repeat(1000);
         let preview = model.transaction_cell(&record, 6, 32).text;
         assert!(preview.ends_with('…'));
         assert!(preview.len() <= 32);
@@ -5954,7 +5971,7 @@ mod tests {
             .map(|id| transaction(id, id * 4, &format!("row {id}")))
             .collect();
         let generator = Arc::new(
-            LoadedGenerator::new(
+            crate::data::loaded_tracks::LoadedGenerator::new(
                 volna_trace::data::transactions::TrackRef(7),
                 records,
                 HashMap::new(),
@@ -5974,7 +5991,7 @@ mod tests {
             MemoryBudget::new(16 * 1024 * 1024),
             Translators::builtin(),
         );
-        model.set_generator(generator);
+        model.set_generator(generator.rows().clone());
         model.state = TableState::Ready;
         model.layout.body = Rect::from_xywh(0.0, 0.0, 800.0, 10_000.0);
         model.layout.row_height = ROW_HEIGHT;

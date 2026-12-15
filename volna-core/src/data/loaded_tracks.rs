@@ -2,7 +2,8 @@
 //! placement.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::hash_map::Entry;
+use std::sync::{Arc, OnceLock};
 use volna_trace::data::loaded_tracks::{LoadedGenerator as RawGenerator, LoadedTrack as RawTrack};
 use volna_trace::data::loaded_tracks::{LoadedRelation, TransactionLocation};
 use volna_trace::data::transactions::{TrackRef, Transaction, TransactionRef, TransactionStage};
@@ -45,14 +46,15 @@ impl StageCensus {
         for stage in stages {
             checkpoint().await;
             if self.lanes.get(lane).is_none_or(|l| l.lane != stage.lane) {
-                if !index.lanes.contains_key(stage.lane.as_str())
-                    && let Some(r) = reservation
+                let entry = index.lanes.entry(&stage.lane);
+                if let Some(r) = reservation
+                    && matches!(entry, Entry::Vacant(_))
                 {
                     r.grow_object("the generator view", 512 + stage.lane.len() as u64 * 4)?;
                 }
-                lane = *index.lanes.entry(&stage.lane).or_insert_with(|| {
+                lane = *entry.or_insert_with(|| {
                     self.lanes.push(LaneCensus {
-                        lane: stage.lane.clone(),
+                        lane: stage.lane.to_string(),
                         stages: 0,
                         names: Vec::new(),
                     });
@@ -69,24 +71,20 @@ impl StageCensus {
             let name = if census.names.get(hint).is_some_and(|n| n.name == stage.name) {
                 hint
             } else {
-                if !index
-                    .names
-                    .contains_key(&(stage.lane.as_str(), stage.name.as_str()))
-                    && let Some(r) = reservation
+                let entry = index.names.entry((&stage.lane, &stage.name));
+                if let Some(r) = reservation
+                    && matches!(entry, Entry::Vacant(_))
                 {
                     r.grow_object("the generator view", 512 + stage.name.len() as u64 * 4)?;
                 }
-                *index
-                    .names
-                    .entry((&stage.lane, &stage.name))
-                    .or_insert_with(|| {
-                        census.names.push(NameCensus {
-                            name: stage.name.clone(),
-                            count: 0,
-                            position_sum: 0,
-                        });
-                        census.names.len() - 1
-                    })
+                *entry.or_insert_with(|| {
+                    census.names.push(NameCensus {
+                        name: stage.name.to_string(),
+                        count: 0,
+                        position_sum: 0,
+                    });
+                    census.names.len() - 1
+                })
             };
             census.names[name].count += 1;
             census.names[name].position_sum += position;
@@ -123,10 +121,9 @@ pub struct LoadedGenerator {
     stages_exceed_owner: bool,
     stage_census: StageCensus,
     palette: crate::pipeline::palette::StagePalette,
-    stage_order: Vec<Vec<usize>>,
+    stage_order: Vec<OnceLock<Box<[usize]>>>,
     pub(crate) row_index: Option<crate::pipeline::occupancy::RowIndex>,
     reservation: Option<volna_trace::remote::memory::Reservation>,
-    placed_reservation: Option<volna_trace::remote::memory::Reservation>,
 }
 impl std::ops::Deref for LoadedGenerator {
     type Target = RawGenerator;
@@ -147,15 +144,17 @@ impl LoadedGenerator {
         mut checkpoint: impl FnMut() -> F,
     ) -> anyhow::Result<Self> {
         let transactions = raw.transactions();
-        let mut upper = (transactions.len() as u64)
-            .saturating_mul(128)
-            .saturating_add(256);
+        let mut order_bytes = 0u64;
         for tx in transactions {
             checkpoint().await;
-            upper = upper.saturating_add(
+            order_bytes = order_bytes.saturating_add(
                 (tx.stages.len() as u64).saturating_mul(std::mem::size_of::<usize>() as u64),
             );
         }
+        let upper = (transactions.len() as u64)
+            .saturating_mul(128)
+            .saturating_add(256)
+            .saturating_add(order_bytes);
         let mut reservation = budget
             .map(|b| b.reserve_object("the generator view", upper))
             .transpose()?;
@@ -222,39 +221,17 @@ impl LoadedGenerator {
         let palette =
             crate::pipeline::palette::StagePalette::from_censuses(std::iter::once(&stage_census));
         let mut stage_order = Vec::with_capacity(transactions.len());
-        for tx in transactions {
-            checkpoint().await;
-            let mut lanes = HashMap::new();
-            for stage in &tx.stages {
-                checkpoint().await;
-                let rank = lanes.len() + 1;
-                lanes.entry(stage.lane.as_str()).or_insert(rank);
-            }
-            let mut order: Vec<usize> = (0..tx.stages.len()).collect();
-            order.sort_unstable_by_key(|&i| {
-                let lane = tx.stages[i].lane.as_str();
-                (
-                    if lane == palette.primary_lane() {
-                        0
-                    } else {
-                        lanes[lane]
-                    },
-                    i,
-                )
-            });
-            stage_order.push(order);
-        }
+        // Only the transaction inspector needs lane order. Reserve its eventual
+        // storage now so opening a detail view cannot exceed the track budget.
+        stage_order.resize_with(transactions.len(), OnceLock::new);
         drop(open);
         drop(free);
         let bytes = points
             .as_ref()
             .map_or(0, crate::data::points::PointIndex::bytes)
             + palette.resident_bytes()
-            + (stage_order.capacity() * std::mem::size_of::<Vec<usize>>()) as u64
-            + stage_order
-                .iter()
-                .map(|o| (o.capacity() * std::mem::size_of::<usize>()) as u64)
-                .sum::<u64>()
+            + (stage_order.capacity() * std::mem::size_of::<OnceLock<Box<[usize]>>>()) as u64
+            + order_bytes
             + (sub_rows.capacity() * std::mem::size_of::<usize>()) as u64
             + stage_census.bytes();
         if let Some(r) = &mut reservation {
@@ -279,22 +256,16 @@ impl LoadedGenerator {
             stage_order,
             row_index,
             reservation,
-            placed_reservation: None,
         })
     }
     pub(crate) fn scale_times(&mut self, scale: u64) -> anyhow::Result<()> {
         anyhow::ensure!(scale > 0, "timeline scale must be positive");
         let raw = &self.raw;
-        let budget = self
-            .placed_reservation
-            .as_ref()
-            .map(volna_trace::remote::memory::Reservation::budget)
-            .or_else(|| raw.memory_budget())
-            .or_else(|| {
-                self.reservation
-                    .as_ref()
-                    .map(volna_trace::remote::memory::Reservation::budget)
-            });
+        let budget = raw.memory_budget().or_else(|| {
+            self.reservation
+                .as_ref()
+                .map(volna_trace::remote::memory::Reservation::budget)
+        });
         let reservation = budget
             .as_ref()
             .map(|b| b.reserve_object("the placed generator", raw.resident_bytes()))
@@ -319,7 +290,7 @@ impl LoadedGenerator {
         for tx in &mut transactions {
             time(&mut tx.begin)?;
             time(&mut tx.end)?;
-            for a in &mut tx.attributes {
+            for a in tx.attributes_mut() {
                 scale_attribute(&a.key, &mut a.value, scale);
             }
             for event in &mut tx.events {
@@ -338,18 +309,21 @@ impl LoadedGenerator {
             attributes(&mut relation.relation.attributes);
         }
 
-        self.raw = Arc::new(RawGenerator::new(
+        let mut scaled = RawGenerator::new(
             raw.generator(),
             transactions,
             parents,
             relations,
             raw.parent_labels().clone(),
-        )?);
+        )?;
+        if let Some(reservation) = reservation {
+            scaled.set_reservation(reservation)?;
+        }
+        self.raw = Arc::new(scaled);
         self.median_lifetime = self.median_lifetime.saturating_mul(scale);
         if let Some(index) = &mut self.row_index {
             index.scale_times(scale);
         }
-        self.placed_reservation = reservation;
         Ok(())
     }
     pub fn new(
@@ -395,7 +369,21 @@ impl LoadedGenerator {
     }
     #[must_use]
     pub fn stage_order(&self, ordinal: usize) -> &[usize] {
-        &self.stage_order[ordinal]
+        self.stage_order[ordinal].get_or_init(|| {
+            let stages = &self.transactions()[ordinal].stages;
+            let mut lanes = HashMap::new();
+            for stage in stages {
+                let rank = lanes.len() + 1;
+                lanes.entry(stage.lane.as_str()).or_insert(rank);
+            }
+            let mut order: Vec<_> = (0..stages.len()).collect();
+            let primary = self.palette.primary_lane();
+            order.sort_unstable_by_key(|&i| {
+                let lane = stages[i].lane.as_str();
+                (if lane == primary { 0 } else { lanes[lane] }, i)
+            });
+            order.into_boxed_slice()
+        })
     }
     #[must_use]
     pub fn stage_census(&self) -> &StageCensus {
@@ -475,7 +463,7 @@ mod tests {
             status: Status::Ok,
             kind: SpanKind::Producer,
             parent: None,
-            attributes: vec![],
+            attributes: Default::default(),
             events: vec![],
             stages: vec![],
         }

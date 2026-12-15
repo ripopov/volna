@@ -53,7 +53,7 @@ impl StageVisibility {
 
     #[must_use]
     pub fn is_stage_hidden(&self, stage: &TransactionStage, primary_lane: &str) -> bool {
-        stage.lane == primary_lane && self.hidden.contains(&stage.name)
+        stage.lane == primary_lane && self.is_hidden(&stage.name)
     }
 
     pub fn toggle(&mut self, stage: String) -> bool {
@@ -276,7 +276,7 @@ mod tests {
             status: Status::Ok,
             kind: SpanKind::Unspecified,
             parent: None,
-            attributes: vec![],
+            attributes: Default::default(),
             events: vec![],
             stages: stages
                 .iter()

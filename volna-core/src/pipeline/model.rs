@@ -1259,7 +1259,7 @@ impl PipelineModel {
         let stage_name = stage
             .and_then(|idx| tx.stages.get(idx))
             .filter(|s| s.lane == self.palette.primary_lane())
-            .map(|s| s.name.clone());
+            .map(|s| s.name.to_string());
         let is_merged = self.is_merged();
         let source_label = is_merged
             .then(|| self.badges.labels.get(source_index).cloned())

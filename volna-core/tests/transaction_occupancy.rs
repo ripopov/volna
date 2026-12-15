@@ -18,7 +18,7 @@ fn record(id: u64, begin: u64, end: u64) -> Transaction {
         },
         kind: SpanKind::Unspecified,
         parent: None,
-        attributes: vec![],
+        attributes: Default::default(),
         events: vec![],
         stages: vec![],
     }

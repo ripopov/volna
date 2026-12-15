@@ -3717,7 +3717,8 @@ mod tests {
                             attributes: vec![TransactionAttribute {
                                 key: "vtr.label".into(),
                                 value: AttributeValue::Text(label.into()),
-                            }],
+                            }]
+                            .into(),
                             events: vec![],
                             stages: vec![],
                         }],

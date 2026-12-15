@@ -770,7 +770,7 @@ fn lifeline(
                         let label = if bin_count > 1 {
                             format!("{} (×{bin_count})", dominant.name)
                         } else {
-                            dominant.name.clone()
+                            dominant.name.to_string()
                         };
                         cells.push(LaneCell {
                             name: budget.text(&label),
@@ -1022,15 +1022,11 @@ fn related(
     limit: usize,
     budget: &mut Budget,
 ) -> Section<RefRow> {
-    let here = TransactionLocation {
-        transaction: tx.id,
-        generator: Some(track.item),
-    };
     let parent = generator.parent(tx.id);
     let children = || {
-        doc.resident_generators(track.trace).flat_map(move |other| {
+        doc.resident_rows(track.trace).flat_map(move |other| {
             other
-                .children(here)
+                .children(tx.id)
                 .iter()
                 .map(move |&child| TransactionLocation {
                     transaction: child,
@@ -1051,8 +1047,8 @@ fn related(
     );
     let total = usize::from(parent.is_some())
         + doc
-            .resident_generators(track.trace)
-            .map(|other| other.children(here).len())
+            .resident_rows(track.trace)
+            .map(|other| other.children(tx.id).len())
             .sum::<usize>()
         + edge_count;
     let entries = parent
@@ -1091,7 +1087,7 @@ fn related(
         }
         let resident = target
             .generator
-            .and_then(|generator| doc.resident_generator(track.with(generator)));
+            .and_then(|generator| doc.table_rows(track.with(generator))?.ok());
         let label = resident
             .as_ref()
             .and_then(|g| g.transaction(target.transaction))
@@ -1198,7 +1194,7 @@ pub fn copy_tsv(
     )?;
     if !tx.attributes.is_empty() {
         row(&mut text, &["Attribute", "Value"])?;
-        for attribute in &tx.attributes {
+        for attribute in tx.attributes.iter() {
             let value = super::attributes::copy_value(&attribute.value, limit)?;
             row(&mut text, &[&attribute.key, &value])?;
         }

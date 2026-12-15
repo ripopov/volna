@@ -8,7 +8,7 @@ pub mod format;
 pub mod layout;
 pub mod model;
 pub mod paint;
-pub mod query;
+mod query;
 mod selection;
 pub mod sort;
 pub mod source;

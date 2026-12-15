@@ -110,7 +110,7 @@ pub(super) const INTEGER_SHAPE: SignalShape = SignalShape::Vector { width: 64 };
 impl TransactionColumn {
     pub(super) fn shape(
         &self,
-        generator: &crate::data::loaded_tracks::LoadedGenerator,
+        generator: &volna_trace::data::loaded_tracks::GeneratorRows,
     ) -> Option<SignalShape> {
         match self {
             Self::Id => Some(INTEGER_SHAPE),

@@ -1,7 +1,7 @@
 //! Column identity, visibility and order for transaction and signal tables.
 
 use crate::clock::{ClockTimeline, CycleReadout};
-use crate::data::loaded_tracks::LoadedGenerator;
+use volna_trace::data::loaded_tracks::GeneratorRows;
 use volna_trace::data::transactions::{
     AttributeSummary, AttributeType, AttributeValue, Transaction, TransactionAttribute,
 };
@@ -106,7 +106,7 @@ impl TransactionColumn {
         Some(value.resolved())
     }
 
-    pub(super) fn filter_type(&self, generator: &LoadedGenerator) -> AttributeType {
+    pub(super) fn filter_type(&self, generator: &GeneratorRows) -> AttributeType {
         match self {
             Self::Begin | Self::Duration | Self::End => AttributeType::Time,
             Self::Id => AttributeType::U64,
@@ -119,10 +119,7 @@ impl TransactionColumn {
         }
     }
 
-    pub(super) fn summary<'a>(
-        &self,
-        generator: &'a LoadedGenerator,
-    ) -> Option<&'a AttributeSummary> {
+    pub(super) fn summary<'a>(&self, generator: &'a GeneratorRows) -> Option<&'a AttributeSummary> {
         let key = self.attribute_key()?;
         let catalogue = generator.attribute_catalogue();
         let index = catalogue
@@ -131,7 +128,7 @@ impl TransactionColumn {
         Some(&catalogue[index])
     }
 
-    pub(super) fn example<'a>(&self, generator: &'a LoadedGenerator) -> Option<&'a AttributeValue> {
+    pub(super) fn example<'a>(&self, generator: &'a GeneratorRows) -> Option<&'a AttributeValue> {
         let entry = self.summary(generator)?;
         if entry.value_type == AttributeType::Mixed {
             return None;

@@ -231,7 +231,7 @@ pub struct TransactionEvent {
     /// Located source; embedded activity has no generator.
     pub generator: Option<TrackRef>,
     pub time: u64,
-    pub name: String,
+    pub name: smol_str::SmolStr,
     pub attributes: Attributes,
 }
 
@@ -240,8 +240,8 @@ pub struct TransactionStage {
     pub id: TransactionRef,
     /// Located source; embedded activity has no generator.
     pub generator: Option<TrackRef>,
-    pub name: String,
-    pub lane: String,
+    pub name: smol_str::SmolStr,
+    pub lane: smol_str::SmolStr,
     pub begin: u64,
     pub end: Option<u64>,
     pub attributes: Attributes,
@@ -258,9 +258,15 @@ pub struct Transaction {
     #[serde(with = "kind_code")]
     pub kind: SpanKind,
     pub parent: Option<TransactionRef>,
-    pub attributes: Vec<TransactionAttribute>,
+    pub attributes: std::sync::Arc<Vec<TransactionAttribute>>,
     pub events: Vec<TransactionEvent>,
     pub stages: Vec<TransactionStage>,
+}
+
+impl Transaction {
+    pub fn attributes_mut(&mut self) -> &mut Vec<TransactionAttribute> {
+        std::sync::Arc::make_mut(&mut self.attributes)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

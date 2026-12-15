@@ -19,8 +19,8 @@ use std::{
     sync::{Arc, Weak},
 };
 use volna_core::Command;
-use volna_core::data::loaded_tracks::LoadedGenerator;
 use volna_core::icons::IconName;
+use volna_trace::data::loaded_tracks::GeneratorRows;
 use volna_trace::data::transactions::{AttributeType, AttributeValue};
 
 use volna_core::panels::PanelId;
@@ -109,7 +109,7 @@ impl MemberPaths {
 
 #[derive(Default)]
 struct Members {
-    generator: Weak<LoadedGenerator>,
+    generator: Weak<GeneratorRows>,
     selected: Option<usize>,
     may_have_maps: bool,
     catalogue: Vec<Rc<TransactionColumn>>,
@@ -117,7 +117,7 @@ struct Members {
 }
 
 impl Members {
-    fn load_catalogue(&mut self, g: &Arc<LoadedGenerator>) {
+    fn load_catalogue(&mut self, g: &Arc<GeneratorRows>) {
         self.generator = Arc::downgrade(g);
         self.may_have_maps = false;
         let mut paths = MemberPaths::default();
@@ -140,7 +140,7 @@ impl Members {
         self.catalogue = paths.finish();
     }
 
-    fn update(&mut self, g: &Arc<LoadedGenerator>, selected: Option<usize>) {
+    fn update(&mut self, g: &Arc<GeneratorRows>, selected: Option<usize>) {
         if !self.generator.ptr_eq(&Arc::downgrade(g)) {
             self.load_catalogue(g);
         } else if self.selected == selected {
@@ -149,7 +149,7 @@ impl Members {
         self.selected = selected;
         let mut paths = MemberPaths::default();
         if let Some(tx) = selected.and_then(|i| g.transactions().get(i)) {
-            for attr in &tx.attributes {
+            for attr in tx.attributes.iter() {
                 if matches!(attr.value.resolved(), AttributeValue::Map(_)) {
                     paths.collect(&mut vec![attr.key.clone()], &attr.value);
                 }

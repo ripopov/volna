@@ -181,7 +181,7 @@ mod tests {
                 status: Status::Ok,
                 kind: SpanKind::Unspecified,
                 parent: None,
-                attributes: vec![],
+                attributes: Default::default(),
                 events: vec![],
                 stages: vec![],
             })

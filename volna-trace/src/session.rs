@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::data::{Hierarchy, SignalHistory, SignalRef, TraceInfo};
 
-pub use crate::data::vtr_source::LocalSession;
+pub use crate::data::vtr_source::{LocalSession, TableLoader, TablePreview};
 
 pub type SignalLoads = Vec<(SignalRef, anyhow::Result<Arc<dyn SignalHistory>>)>;
 
@@ -75,6 +75,10 @@ pub trait Session: Send + Sync {
         _load_policy: crate::data::ActivityLoadPolicy,
     ) -> anyhow::Result<()> {
         anyhow::bail!("this session cannot build an activity index")
+    }
+    /// Optional local projection for tables that only need owner rows.
+    fn table_loader(&self, _track: crate::data::transactions::TrackRef) -> Option<TableLoader> {
+        None
     }
     fn load_track(
         &self,
@@ -179,22 +183,17 @@ impl Session for AccountedSession {
         self.inner
             .build_activity(options, budget, cache_dir, load_policy)
     }
+    fn table_loader(&self, track: crate::data::transactions::TrackRef) -> Option<TableLoader> {
+        let mut loader = self.inner.table_loader(track)?;
+        loader.budget = Some(self.budget.clone());
+        Some(loader)
+    }
     fn load_track(
         &self,
         track: crate::data::transactions::TrackRef,
     ) -> anyhow::Result<crate::data::loaded_tracks::LoadedTrack> {
         let mut loaded = self.inner.load_track(track)?;
-        for generator in &mut loaded.generators {
-            let Some(generator) = Arc::get_mut(generator) else {
-                anyhow::bail!("new local track unexpectedly shared its generator owner");
-            };
-            if generator.reservation.is_none() {
-                generator.reservation = Some(
-                    self.budget
-                        .reserve_object("a generator", generator.resident_bytes())?,
-                );
-            }
-        }
+        loaded.reserve(&self.budget)?;
         Ok(loaded)
     }
     fn load_signal(&self, signal: SignalRef) -> anyhow::Result<Arc<dyn SignalHistory>> {

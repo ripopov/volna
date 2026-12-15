@@ -1,118 +1,117 @@
 //! Project typed records and interned metadata into viewer values.
 
-use super::loaded_tracks::{LoadedGenerator, LoadedRelation, LoadedTrack, TransactionLocation};
+use super::loaded_tracks::{
+    GeneratorRows, LoadedGenerator, LoadedRelation, LoadedTrack, TransactionLocation,
+};
 use super::transactions::{
     AttributeValue, Attributes, DEFAULT_LANE, Relation, SharedValue, Track, TrackRef, Transaction,
     TransactionAttribute, TransactionEvent, TransactionRef, TransactionStage,
 };
-use super::vtr_source::{LocalReader, LocalSession};
+use super::vtr_source::LocalReader;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vtr::{NodeData, Reader, Value, schema::TypeKind};
 
-pub(super) fn load_track(session: &LocalSession, track: TrackRef) -> anyhow::Result<LoadedTrack> {
-    anyhow::ensure!(
-        session.tracks.iter().any(|t| t.id == track),
-        "unknown transaction track {}",
-        track.0
-    );
-    let mut records = Vec::new();
-    let mut stage_owners = HashSet::new();
-    let mut accept = |record: vtr::Record| {
-        if record.kind() == vtr::RecordKind::Stage
-            && let Some(parent) = record.parent()
-        {
-            stage_owners.insert(TransactionRef(parent));
+pub(super) fn load_track(
+    reader: &LocalReader,
+    track: TrackRef,
+    preview: Option<&GeneratorRows>,
+) -> anyhow::Result<LoadedTrack> {
+    let mut records = scan_blocks(reader, track, |blocks| {
+        let mut owners = Vec::new();
+        for block in blocks {
+            block.visit(|record| {
+                owners.push(record);
+                true
+            })?;
         }
-        records.push(record);
-        true
-    };
-    session.reader.transactions(
-        vtr::TransactionQuery {
-            generator: Some(track.0),
-            ..Default::default()
-        },
-        &mut accept,
-    )?;
-    session.reader.records(
+        let with_children: Vec<_> = owners
+            .iter()
+            .filter(|r| !r.child_blocks().is_empty())
+            .cloned()
+            .collect();
+        let mut expansions = reader.expand_many(&with_children)?.into_iter();
+        owners
+            .iter()
+            .map(|record| {
+                let activity = (!record.child_blocks().is_empty()).then(|| {
+                    expansions
+                        .next()
+                        .expect("one expansion per requested owner")
+                });
+                transaction(reader, record, activity, preview)
+            })
+            .collect()
+    })?;
+    let mut stage_owners = HashSet::new();
+    let mut result = Ok(());
+    reader.records(
         vtr::RecordQuery {
             generator: Some(track.0),
             ..Default::default()
         },
-        &mut accept,
+        |record| {
+            if record.kind() == vtr::RecordKind::Stage
+                && let Some(parent) = record.parent()
+            {
+                stage_owners.insert(TransactionRef(parent));
+            }
+            result = transaction(reader, &record, None, None).map(|row| records.push(row));
+            result.is_ok()
+        },
     )?;
-    let owners: Vec<_> = records
-        .iter()
-        .filter(|record| !record.child_blocks().is_empty())
-        .cloned()
-        .collect();
-    let mut expansions: HashMap<_, _> = session
-        .reader
-        .expand_many(&owners)?
-        .into_iter()
-        .map(|expansion| (expansion.owner.id(), expansion))
-        .collect();
-    drop(owners);
-    let records: Vec<_> = records
-        .into_iter()
-        .map(|record| transaction(&session.reader, &record, expansions.remove(&record.id())))
-        .collect::<anyhow::Result<_>>()?;
-    let mut owners: HashMap<_, _> = records
-        .iter()
-        .flat_map(|record| {
-            std::iter::once((record.id, Some(track)))
-                .chain(
-                    record
-                        .events
-                        .iter()
-                        .map(|event| (event.id, Some(event.generator.unwrap_or(track)))),
-                )
-                .chain(
-                    record
-                        .stages
-                        .iter()
-                        .map(|stage| (stage.id, Some(stage.generator.unwrap_or(track)))),
-                )
-        })
-        .collect();
+    result?;
+    let mut rows = GeneratorRows::new(track, records)?;
+    if let Some(preview) = preview {
+        anyhow::ensure!(
+            preview.transactions().len() == rows.transactions().len(),
+            "table row count changed"
+        );
+        rows.shared_reservation
+            .clone_from(&preview.shared_reservation);
+    }
+    let mut external_sources = HashMap::new();
     let mut parent_labels = HashMap::new();
     let mut external = HashSet::new();
-    for record in &records {
+    for record in rows.transactions() {
         if let Some(parent) = record.parent
-            && !owners.contains_key(&parent)
+            && rows.record_generator(parent).is_none()
         {
             external.insert(parent);
         }
     }
     let mut incident = Vec::new();
     let mut ordinal = 0;
-    session.reader.scan_relations(|edge| {
+    reader.scan_relations(|edge| {
         let id = ordinal;
         ordinal += 1;
-        if owners.contains_key(&TransactionRef(edge.source))
-            || owners.contains_key(&TransactionRef(edge.destination))
+        if rows.record_generator(TransactionRef(edge.source)).is_some()
+            || rows
+                .record_generator(TransactionRef(edge.destination))
+                .is_some()
         {
             for endpoint in [edge.source, edge.destination] {
-                if !owners.contains_key(&TransactionRef(endpoint)) {
+                if rows.record_generator(TransactionRef(endpoint)).is_none() {
                     external.insert(TransactionRef(endpoint));
                 }
             }
-            incident.push((id, relation(&session.reader, edge)));
+            incident.push((id, relation(reader, edge)));
         }
         true
     })?;
     let external: Vec<_> = external.into_iter().collect();
     let mut embedded = HashMap::<_, Vec<_>>::new();
     reference_summaries(
-        &session.reader,
+        reader,
         &external.iter().map(|id| id.0).collect::<Vec<_>>(),
         |index, record| {
             let id = external[index];
             if let Some(generator) = record.generator() {
-                owners.insert(id, Some(TrackRef(generator)));
+                external_sources.insert(id, TrackRef(generator));
                 if stage_owners.contains(&id)
                     && let Some(label) =
-                        record_label(&session.reader, record.attributes(), record.payload())?
+                        record_label(reader, record.attributes(), record.payload())?
                 {
                     parent_labels.insert(id, label);
                 }
@@ -123,31 +122,34 @@ pub(super) fn load_track(session: &LocalSession, track: TrackRef) -> anyhow::Res
         },
     )?;
     let parents: Vec<_> = embedded.keys().copied().collect();
-    reference_summaries(&session.reader, &parents, |index, record| {
+    reference_summaries(reader, &parents, |index, record| {
         for &id in &embedded[&parents[index]] {
-            owners.insert(id, record.generator().map(TrackRef));
+            if let Some(source) = record.generator() {
+                external_sources.insert(id, TrackRef(source));
+            }
             if stage_owners.contains(&id)
-                && let Some(label) =
-                    record_label(&session.reader, record.attributes(), record.payload())?
+                && let Some(label) = record_label(reader, record.attributes(), record.payload())?
             {
                 parent_labels.insert(id, label);
             }
         }
         Ok(())
     })?;
-    for id in external {
-        owners.entry(id).or_insert(None);
-    }
+    let source = |id| {
+        rows.record_generator(id)
+            .or_else(|| external_sources.get(&id).copied())
+    };
     let edges = incident
         .into_iter()
         .map(|(id, relation)| LoadedRelation {
             id,
-            from_generator: owners[&relation.from],
-            to_generator: owners[&relation.to],
+            from_generator: source(relation.from),
+            to_generator: source(relation.to),
             relation,
         })
         .collect();
-    let parents = records
+    let parents = rows
+        .transactions()
         .iter()
         .filter_map(|record| {
             record.parent.map(|parent| {
@@ -155,13 +157,13 @@ pub(super) fn load_track(session: &LocalSession, track: TrackRef) -> anyhow::Res
                     record.id,
                     TransactionLocation {
                         transaction: parent,
-                        generator: owners[&parent],
+                        generator: source(parent),
                     },
                 )
             })
         })
         .collect();
-    let generator = LoadedGenerator::new(track, records, parents, edges, parent_labels)?;
+    let generator = LoadedGenerator::from_rows(rows, parents, edges, parent_labels)?;
     Ok(LoadedTrack {
         track,
         generators: vec![Arc::new(generator)],
@@ -408,46 +410,48 @@ fn record_label(
 
 fn record_attributes(
     reader: &LocalReader,
-    record: &vtr::Record,
+    attributes: &[vtr::Attribute],
+    kind: Option<vtr::RecordKind>,
+    payload: vtr::PayloadView,
 ) -> anyhow::Result<Vec<TransactionAttribute>> {
-    let mut attrs: Vec<_> = attributes(reader, record.attributes())
-        .into_iter()
-        .map(|(key, value)| TransactionAttribute {
+    let mut budget = vtr::schema::DEFAULT_PAYLOAD_LIMIT;
+    let payload = payload_value(reader, &payload, &mut budget)?;
+    let fields = match &payload {
+        AttributeValue::Map(fields) => fields.len(),
+        AttributeValue::Null => 0,
+        _ => 1,
+    };
+    let mut attrs = Vec::with_capacity(attributes.len() + usize::from(kind.is_some()) + fields);
+    for attribute in attributes {
+        let key = reader.string(attribute.key)?;
+        let value = value(reader, &attribute.value);
+        attrs.push(TransactionAttribute {
             key: if key == "vtr.label" && matches!(value.resolved(), AttributeValue::Text(_)) {
-                key
+                key.into()
             } else {
                 format!("attributes.{key}")
             },
             value,
-        })
-        .collect();
-    attrs.push(TransactionAttribute {
-        key: "record.kind".into(),
-        value: AttributeValue::Text(
-            match record.kind() {
-                vtr::RecordKind::Transaction => "transaction",
-                vtr::RecordKind::Clock => "clock",
-                vtr::RecordKind::Event => "event",
-                vtr::RecordKind::Stage => "stage",
-                vtr::RecordKind::Log => "log",
-                vtr::RecordKind::EmbeddedEvent => "embedded event",
-                vtr::RecordKind::EmbeddedStage => "embedded stage",
-            }
-            .into(),
-        ),
-    });
-    let log_metadata = if record.kind() == vtr::RecordKind::Log {
-        vtr::logging::metadata(reader, record.datatype())?
-    } else {
-        None
-    };
-    let payload = if log_metadata.is_some() {
-        record.payload().field("value")?
-    } else {
-        record.payload()
-    };
-    let mut budget = vtr::schema::DEFAULT_PAYLOAD_LIMIT;
-    match payload_value(reader, &payload, &mut budget)? {
+        });
+    }
+    if let Some(kind) = kind {
+        attrs.push(TransactionAttribute {
+            key: "record.kind".into(),
+            value: AttributeValue::Text(
+                match kind {
+                    vtr::RecordKind::Transaction => "transaction",
+                    vtr::RecordKind::Clock => "clock",
+                    vtr::RecordKind::Event => "event",
+                    vtr::RecordKind::Stage => "stage",
+                    vtr::RecordKind::Log => "log",
+                    vtr::RecordKind::EmbeddedEvent => "embedded event",
+                    vtr::RecordKind::EmbeddedStage => "embedded stage",
+                }
+                .into(),
+            ),
+        });
+    }
+    match payload {
         AttributeValue::Map(fields) => {
             attrs.extend(fields.into_iter().map(|(key, value)| TransactionAttribute {
                 key: if key == "vtr.label" && matches!(value.resolved(), AttributeValue::Text(_)) {
@@ -464,7 +468,94 @@ fn record_attributes(
             value,
         }),
     }
-    if log_metadata.is_some() {
+    Ok(attrs)
+}
+
+fn table_row(
+    reader: &LocalReader,
+    record: &vtr::RecordSummary,
+    formatted_log: bool,
+) -> anyhow::Result<Transaction> {
+    let payload = record.payload();
+    let payload = if formatted_log {
+        payload.field("value")?
+    } else {
+        payload
+    };
+    let attrs = record_attributes(reader, record.attributes(), Some(record.kind()), payload)?;
+    Ok(Transaction {
+        id: TransactionRef(record.id()),
+        generator: TrackRef(record.generator().context("record has no source")?),
+        begin: record.begin(),
+        end: record.end(),
+        status: record.status(),
+        kind: record.span_kind(),
+        parent: record.parent().map(TransactionRef),
+        attributes: attrs.into(),
+        events: Vec::new(),
+        stages: Vec::new(),
+    })
+}
+
+fn scan_blocks(
+    reader: &LocalReader,
+    track: TrackRef,
+    scan: impl Fn(&[vtr::trace::TransactionBlock<'_>]) -> anyhow::Result<Vec<Transaction>> + Sync + Send,
+) -> anyhow::Result<Vec<Transaction>> {
+    let blocks: Vec<_> = reader.transaction_blocks(track.0).collect();
+    if blocks.len() <= 1 {
+        return scan(&blocks);
+    }
+    // Nearby owners often share child pages. Batch them for expand_many while
+    // bounding the temporary owner and expansion vectors on long recordings.
+    let batch = blocks
+        .len()
+        .div_ceil(rayon::current_num_threads() * 4)
+        .clamp(1, 64);
+    let chunks: Vec<_> = blocks
+        .par_chunks(batch)
+        .map(scan)
+        .collect::<anyhow::Result<_>>()?;
+    let mut rows = Vec::with_capacity(chunks.iter().map(Vec::len).sum());
+    for chunk in chunks {
+        rows.extend(chunk);
+    }
+    Ok(rows)
+}
+
+pub(super) fn load_table(reader: &LocalReader, track: TrackRef) -> anyhow::Result<GeneratorRows> {
+    let rows = scan_blocks(reader, track, |blocks| {
+        let mut rows = Vec::new();
+        for block in blocks {
+            let mut result = Ok(());
+            block.summaries(|record| {
+                result = table_row(reader, &record, false).map(|row| rows.push(row));
+                result.is_ok()
+            })?;
+            result?;
+        }
+        Ok(rows)
+    })?;
+    GeneratorRows::new(track, rows)
+}
+
+fn transaction(
+    reader: &LocalReader,
+    record: &vtr::Record,
+    activity: Option<vtr::trace::Expansion>,
+    preview: Option<&GeneratorRows>,
+) -> anyhow::Result<Transaction> {
+    let formatted_log = record.kind() == vtr::RecordKind::Log
+        && vtr::logging::metadata(reader, record.datatype())?.is_some();
+    let mut transaction = match preview {
+        Some(rows) => rows
+            .transaction(TransactionRef(record.id()))
+            .context("transaction missing from table")?
+            .clone(),
+        None => table_row(reader, &record.clone().into(), formatted_log)?,
+    };
+    if formatted_log {
+        let attrs = transaction.attributes_mut();
         let datatype = record.datatype();
         let declaration = reader.declarations().types.get(datatype)?;
         attrs.push(TransactionAttribute {
@@ -486,56 +577,37 @@ fn record_attributes(
             value: message,
         });
     }
-    Ok(attrs)
-}
-
-fn transaction(
-    reader: &LocalReader,
-    record: &vtr::Record,
-    activity: Option<vtr::trace::Expansion>,
-) -> anyhow::Result<Transaction> {
-    let attrs = record_attributes(reader, record)?;
-    let mut transaction = Transaction {
-        id: TransactionRef(record.id()),
-        generator: TrackRef(record.generator().context("record has no source")?),
-        begin: record.begin(),
-        end: record.end(),
-        status: record.status(),
-        kind: record.span_kind(),
-        parent: record.parent().map(TransactionRef),
-        attributes: attrs,
-        events: record
-            .events()
-            .iter()
-            .map(|event| TransactionEvent {
-                id: TransactionRef(event.id),
-                generator: None,
-                time: event.time,
-                name: reader.string(event.name).expect("event name").into(),
-                attributes: attributes(reader, &event.attributes),
-            })
-            .collect(),
-        stages: record
-            .stages()
-            .iter()
-            .map(|stage| TransactionStage {
-                id: TransactionRef(stage.id),
-                generator: None,
-                name: reader.string(stage.name).expect("stage name").into(),
-                lane: match reader.string(stage.lane).expect("stage lane") {
-                    "" => DEFAULT_LANE,
-                    lane => lane,
-                }
-                .into(),
-                begin: stage.begin,
-                end: stage.end,
-                attributes: attributes(reader, &stage.attributes),
-            })
-            .collect(),
-    };
+    transaction.events = record
+        .events()
+        .iter()
+        .map(|event| TransactionEvent {
+            id: TransactionRef(event.id),
+            generator: None,
+            time: event.time,
+            name: reader.string(event.name).expect("event name").into(),
+            attributes: attributes(reader, &event.attributes),
+        })
+        .collect();
+    transaction.stages = record
+        .stages()
+        .iter()
+        .map(|stage| TransactionStage {
+            id: TransactionRef(stage.id),
+            generator: None,
+            name: reader.string(stage.name).expect("stage name").into(),
+            lane: match reader.string(stage.lane).expect("stage lane") {
+                "" => DEFAULT_LANE,
+                lane => lane,
+            }
+            .into(),
+            begin: stage.begin,
+            end: stage.end,
+            attributes: attributes(reader, &stage.attributes),
+        })
+        .collect();
     if let Some(activity) = activity {
         if !activity.missing_blocks.is_empty() {
-            transaction.attributes.push(TransactionAttribute {
+            transaction.attributes_mut().push(TransactionAttribute {
                 key: "record.missing_child_blocks".into(),
                 value: AttributeValue::List(
                     activity
@@ -546,31 +618,39 @@ fn transaction(
                 ),
             });
         }
+        let events = activity
+            .located
+            .iter()
+            .filter(|child| child.kind() == vtr::RecordKind::Event)
+            .count();
+        transaction.events.reserve_exact(events);
+        transaction
+            .stages
+            .reserve_exact(activity.located.len() - events);
         for located in activity.located {
-            let child = self::transaction(reader, &located, None)?;
-            let node = reader.node(vtr::NodeId(child.generator.0))?;
-            let name = reader.string(node.name)?.to_owned();
-            let attributes = child
-                .attributes
-                .into_iter()
-                .filter(|attr| attr.key != "record.kind")
-                .map(|attr| (attr.key, attr.value))
-                .collect();
+            let generator = TrackRef(located.generator().context("child has no source")?);
+            let node = reader.node(vtr::NodeId(generator.0))?;
+            let name = reader.string(node.name)?.into();
+            let attributes =
+                record_attributes(reader, located.attributes(), None, located.payload())?
+                    .into_iter()
+                    .map(|attr| (attr.key, attr.value))
+                    .collect();
             match located.kind() {
                 vtr::RecordKind::Event => transaction.events.push(TransactionEvent {
-                    id: child.id,
-                    generator: Some(child.generator),
-                    time: child.begin,
+                    id: TransactionRef(located.id()),
+                    generator: Some(generator),
+                    time: located.begin(),
                     name,
                     attributes,
                 }),
                 vtr::RecordKind::Stage => transaction.stages.push(TransactionStage {
-                    id: child.id,
-                    generator: Some(child.generator),
+                    id: TransactionRef(located.id()),
+                    generator: Some(generator),
                     name,
                     lane: DEFAULT_LANE.into(),
-                    begin: child.begin,
-                    end: Some(child.end),
+                    begin: located.begin(),
+                    end: Some(located.end()),
                     attributes,
                 }),
                 _ => anyhow::bail!("unexpected located child kind"),

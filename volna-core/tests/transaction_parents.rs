@@ -62,7 +62,8 @@ impl Ancestry {
                 attributes: vec![TransactionAttribute {
                     key: "vtr.label".into(),
                     value: AttributeValue::Text(format!("transaction {i}")),
-                }],
+                }]
+                .into(),
                 events: vec![],
                 stages: vec![],
             });

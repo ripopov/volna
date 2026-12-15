@@ -3,12 +3,10 @@
 use std::path::PathBuf;
 use volna_core::testing::{a_all, complete_pending};
 use volna_core::trace::TraceId;
-use volna_trace::session::LoadRequest as TraceRequest;
 
 use volna_core::app::{App, Command, PanelLayout};
 use volna_core::geometry::Rect;
 use volna_core::scene::MonoMeasure;
-use volna_core::session::LoadRequest;
 use volna_core::table::columns::TransactionColumn;
 use volna_core::table::{RowIdentity, TableCommand, TableSource, TableState};
 use volna_core::workspace::Workspace;
@@ -505,13 +503,17 @@ fn generator_table_loads_selects_follows_copies_and_keeps_bounded_rows() {
         clicked: None,
     });
     let panel = app.panels.focused_id();
+    let pending = app.take_requests();
     assert!(matches!(
-        app.take_requests().as_slice(),
-        [LoadRequest::Trace(TraceRequest::Track { .. })]
+        app.panels.get(panel).unwrap().kind.table().unwrap().state,
+        TableState::Loading
     ));
     app.handle(Command::Table(panel, TableCommand::Cancel));
     app.handle(Command::Table(panel, TableCommand::Retry));
     complete_pending(&mut app);
+    for request in pending {
+        app.deliver(request.fail(anyhow::anyhow!("cancelled load")));
+    }
     assert!(
         budget.used() > session_bytes + volna_core::table::model::PANEL_BYTES,
         "the native track and table must share the session ledger"
@@ -1183,4 +1185,270 @@ fn shared_descriptions_sort_stably_and_filter_without_expanding_the_graph() {
             expected
         );
     }
+}
+
+#[test]
+fn opening_pipeline_keeps_filtered_and_sorted_table_selection_and_reveals_nested_activity() {
+    use vtr::{Recorder, SourceOptions, Status, Writer};
+    let file = tempfile::Builder::new().suffix(".vtr").tempfile().unwrap();
+    let mut writer = Writer::create(file.path()).unwrap();
+    let work = writer
+        .transactions::<u64>(SourceOptions::new("work", None), "WORK")
+        .unwrap();
+    let queue = writer
+        .stages::<()>(SourceOptions::new("queue", None))
+        .unwrap();
+    let lane = writer.intern("lane").unwrap();
+    let run = writer.intern("run").unwrap();
+    let key = writer.intern("vtr.label").unwrap();
+    let mut last = None;
+    for (time, label) in [(0, "zulu"), (5, "target gamma"), (10, "target alpha")] {
+        let tx = writer.begin_at(work, time, &time, None).unwrap();
+        writer
+            .attribute(tx.owner(), key, vtr::Value::Text(label.into()))
+            .unwrap();
+        let stage = writer.begin_stage_at(queue, tx.owner(), time, &()).unwrap();
+        writer.end_stage_at(stage, time + 1).unwrap();
+        writer
+            .embedded_stage(tx.owner(), time + 1, run, lane, Some(time + 2), vec![])
+            .unwrap();
+        writer.end_at(tx, time + 3, Status::Ok).unwrap();
+        last = Some(tx.id());
+    }
+    writer.close().unwrap();
+    let mut app = App::new();
+    app.set_session(OpenSpec::Path(file.path().into()).open().unwrap());
+    app.handle(Command::OpenTable {
+        selected: a_all(vec![Member::Generator(0)]),
+        clicked: None,
+    });
+    let panel = app.panels.focused_id();
+    complete_pending(&mut app);
+    frame(&mut app, panel);
+    app.handle(Command::Table(panel, TableCommand::Search("target".into())));
+    app.handle(Command::Table(panel, TableCommand::SortColumn(0)));
+    finish_query(&mut app, panel);
+    app.handle(Command::Table(panel, TableCommand::Select(0)));
+    let selected = app.doc.selection().unwrap();
+    assert_eq!(Some(selected.id.0), last);
+    let copied = |app: &App| {
+        app.panels
+            .get(panel)
+            .unwrap()
+            .kind
+            .table()
+            .unwrap()
+            .copy_tsv()
+            .unwrap()
+    };
+    let before = copied(&app);
+    assert!(before.contains("alpha"));
+    app.handle(Command::OpenPipeline {
+        track: selected.track,
+    });
+    assert_eq!(copied(&app), before);
+    complete_pending(&mut app);
+    let table = app.panels.get(panel).unwrap().kind.table().unwrap();
+    assert_eq!(table.len(), 2);
+    assert!(!table.querying());
+    assert_eq!(table.active_ordinal(), Some(0));
+    assert_eq!(copied(&app), before);
+    finish_query(&mut app, panel);
+    let generator = app.doc.resident_generator(selected.track).unwrap();
+    let tx = generator.transaction(selected.id).unwrap();
+    assert_eq!(
+        tx.stages
+            .iter()
+            .map(|stage| stage.name.as_str())
+            .collect::<Vec<_>>(),
+        ["queue", "run"]
+    );
+    assert_eq!(copied(&app), before);
+    assert_eq!(
+        app.panels
+            .get(panel)
+            .unwrap()
+            .kind
+            .table()
+            .unwrap()
+            .active_ordinal(),
+        Some(0)
+    );
+}
+
+#[test]
+fn at_cursor_inspects_a_transaction_selected_in_a_standalone_table() {
+    use volna_core::panels::PanelsCommand;
+    let session = fixture();
+    let track = session
+        .tracks()
+        .iter()
+        .find(|t| t.path.join(".") == "soc.l2.bus.read")
+        .unwrap()
+        .id;
+    let generator = session
+        .hierarchy()
+        .generators()
+        .iter()
+        .position(|g| g.track == track)
+        .unwrap();
+    let mut app = App::new();
+    app.set_session(session);
+    app.handle(Command::OpenTable {
+        selected: a_all(vec![Member::Generator(generator)]),
+        clicked: None,
+    });
+    let table = app.panels.focused_id();
+    complete_pending(&mut app);
+    frame(&mut app, table);
+    app.handle(Command::Table(table, TableCommand::Select(0)));
+    let selected = app.doc.selection().unwrap();
+    app.handle(Command::Panels(PanelsCommand::ToggleBottomDock));
+    complete_pending(&mut app);
+    let list = app
+        .cursor_records_panel()
+        .ready()
+        .expect("At cursor must finish loading");
+    assert_eq!(list.track, selected.track);
+    assert_eq!(
+        list.page(0..list.count)[list.selected_rank.unwrap()].id,
+        selected.id
+    );
+}
+
+fn payload_table() -> (
+    App,
+    volna_core::panels::PanelId,
+    volna_trace::remote::memory::MemoryBudget,
+) {
+    use vtr::{Recorder, SourceOptions, Status, Writer};
+    let file = tempfile::Builder::new().suffix(".vtr").tempfile().unwrap();
+    let mut writer = Writer::create(file.path()).unwrap();
+    let work = writer
+        .transactions::<String>(SourceOptions::new("work", None), "WORK")
+        .unwrap();
+    let payload = "x".repeat(64 * 1024);
+    for time in 0..128 {
+        let tx = writer.begin_at(work, time, &payload, None).unwrap();
+        writer.end_at(tx, time + 1, Status::Ok).unwrap();
+    }
+    writer.close().unwrap();
+    let mut app = App::new();
+    app.set_session(OpenSpec::Path(file.path().into()).open().unwrap());
+    app.handle(Command::OpenTable {
+        selected: a_all(vec![Member::Generator(0)]),
+        clicked: None,
+    });
+    let table = app.panels.focused_id();
+    complete_pending(&mut app);
+    frame(&mut app, table);
+    let budget = app
+        .doc
+        .session(TraceId::A)
+        .unwrap()
+        .memory_budget()
+        .unwrap();
+    (app, table, budget)
+}
+
+#[test]
+fn pipeline_and_a_sorted_table_share_one_payload_under_a_tight_budget() {
+    let (mut app, table, budget) = payload_table();
+    app.handle(Command::Table(table, TableCommand::Search("ok".into())));
+    app.handle(Command::Table(table, TableCommand::SortColumn(1)));
+    finish_query(&mut app, table);
+    app.handle(Command::Table(table, TableCommand::Select(0)));
+    let selected = app.doc.selection().unwrap();
+    app.handle(Command::Table(table, TableCommand::SortColumn(1)));
+    finish_query(&mut app, table);
+    let copied = |app: &App| {
+        app.panels
+            .get(table)
+            .unwrap()
+            .kind
+            .table()
+            .unwrap()
+            .copy_tsv()
+            .unwrap()
+    };
+    let before = copied(&app);
+    app.handle(Command::OpenPipeline {
+        track: selected.track,
+    });
+    let pipeline = app.panels.focused_id();
+    budget.set_limit(16 << 20);
+    complete_pending(&mut app);
+    assert!(matches!(
+        app.panels.pipeline(pipeline).unwrap().rows(&app.doc),
+        volna_core::pipeline::Rows::Ready(_)
+    ));
+    assert_eq!(
+        app.panels.get(table).unwrap().kind.table().unwrap().len(),
+        128
+    );
+    assert_eq!(copied(&app), before);
+}
+
+#[test]
+fn a_shared_payload_still_counts_toward_the_pipeline_object_limit() {
+    use volna_core::pipeline::Rows;
+    let (mut app, table, budget) = payload_table();
+    app.handle(Command::Table(table, TableCommand::Select(0)));
+    let track = app.doc.selection().unwrap().track;
+    budget.set_object_limit(4 << 20);
+    app.handle(Command::OpenPipeline { track });
+    let pipeline = app.panels.focused_id();
+    complete_pending(&mut app);
+    assert!(matches!(
+        app.panels.pipeline(pipeline).unwrap().rows(&app.doc),
+        Rows::Failed(message) if message.contains("object size limit")
+    ));
+    assert_eq!(
+        app.panels.get(table).unwrap().kind.table().unwrap().len(),
+        128
+    );
+    budget.set_object_limit(16 << 20);
+    assert!(
+        app.panels
+            .pipeline_mut(pipeline)
+            .unwrap()
+            .retry(&mut app.doc)
+    );
+    complete_pending(&mut app);
+    assert!(matches!(
+        app.panels.pipeline(pipeline).unwrap().rows(&app.doc),
+        Rows::Ready(_)
+    ));
+}
+
+#[test]
+fn closing_the_table_after_a_refused_upgrade_frees_room_for_pipeline_retry() {
+    use volna_core::{panels::PanelsCommand, pipeline::Rows};
+    let (mut app, table, budget) = payload_table();
+    app.handle(Command::Table(table, TableCommand::Select(0)));
+    let track = app.doc.selection().unwrap().track;
+    app.handle(Command::OpenPipeline { track });
+    let pipeline = app.panels.focused_id();
+    // The track fits after releasing the Table panel and its rows.
+    budget.set_limit(budget.used());
+    complete_pending(&mut app);
+    assert!(
+        matches!(app.panels.pipeline(pipeline).unwrap().rows(&app.doc), Rows::Failed(message) if message.contains("memory budget"))
+    );
+    assert_eq!(
+        app.panels.get(table).unwrap().kind.table().unwrap().len(),
+        128
+    );
+    app.handle(Command::Panels(PanelsCommand::Close(table)));
+    assert!(
+        app.panels
+            .pipeline_mut(pipeline)
+            .unwrap()
+            .retry(&mut app.doc)
+    );
+    complete_pending(&mut app);
+    assert!(matches!(
+        app.panels.pipeline(pipeline).unwrap().rows(&app.doc),
+        Rows::Ready(_)
+    ));
 }

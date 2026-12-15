@@ -139,7 +139,8 @@ mod tests {
                         name: String::new(),
                     },
                 },
-            ],
+            ]
+            .into(),
             events: vec![],
             stages: vec![],
         }
@@ -335,7 +336,7 @@ mod tests {
     fn adjacent_large_timestamps_and_event_labels_remain_exact() {
         let base = (1_u64 << 54) + 32;
         let mut a = record(1, base, "event");
-        a.attributes.push(TransactionAttribute {
+        a.attributes_mut().push(TransactionAttribute {
             key: "vtr.label".into(),
             value: AttributeValue::Text("interrupt".into()),
         });

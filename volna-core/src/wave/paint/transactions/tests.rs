@@ -79,7 +79,8 @@ fn record(id: u64, begin: u64, end: u64, stages: usize) -> Transaction {
         attributes: vec![TransactionAttribute {
             key: "vtr.label".into(),
             value: AttributeValue::Text(format!("instruction {id}")),
-        }],
+        }]
+        .into(),
         events: vec![],
         stages: (0..stages)
             .map(|i| TransactionStage {

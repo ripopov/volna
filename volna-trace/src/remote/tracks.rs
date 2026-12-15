@@ -60,7 +60,7 @@ impl TrackDecoder {
                     for generator in &mut loaded.generators {
                         Arc::get_mut(generator)
                             .expect("unpublished generator")
-                            .shared_reservation = Some(Arc::clone(&shared));
+                            .set_shared_reservation(Arc::clone(&shared));
                     }
                     Ok(loaded)
                 })
@@ -156,7 +156,9 @@ async fn payload(r: &Reader, values: &Values) -> anyhow::Result<TrackPayload> {
                     })
                     .and_then(|n| {
                         n.checked_add(
-                            std::mem::size_of::<crate::data::loaded_tracks::LoadedGenerator>() + 64,
+                            std::mem::size_of::<crate::data::loaded_tracks::LoadedGenerator>()
+                                + std::mem::size_of::<crate::data::loaded_tracks::GeneratorRows>()
+                                + 80,
                         )
                     })
                     .ok_or_else(|| anyhow::anyhow!("track index size overflow"))?;
@@ -169,6 +171,7 @@ async fn payload(r: &Reader, values: &Values) -> anyhow::Result<TrackPayload> {
 }
 
 async fn transaction(r: &Reader, values: &Values) -> anyhow::Result<Transaction> {
+    r.charge(std::mem::size_of::<Vec<TransactionAttribute>>() + 2 * std::mem::size_of::<usize>())?;
     Ok(Transaction {
         id: TransactionRef(r.u64().await?),
         generator: TrackRef(r.u32().await?),
@@ -188,7 +191,8 @@ async fn transaction(r: &Reader, values: &Values) -> anyhow::Result<Transaction>
                     value: attribute(r, values, 0).await?,
                 })
             })
-            .await?,
+            .await?
+            .into(),
         events: r
             .vector(25, || async {
                 // Detail IDs also occupy row indexes and endpoint-validation workspace.
@@ -197,7 +201,7 @@ async fn transaction(r: &Reader, values: &Values) -> anyhow::Result<Transaction>
                     id: TransactionRef(r.u64().await?),
                     generator: optional_track(r).await?,
                     time: r.u64().await?,
-                    name: r.string().await?,
+                    name: r.string().await?.into(),
                     attributes: attributes(r, values, 0).await?,
                 })
             })
@@ -208,8 +212,8 @@ async fn transaction(r: &Reader, values: &Values) -> anyhow::Result<Transaction>
                 Ok(TransactionStage {
                     id: TransactionRef(r.u64().await?),
                     generator: optional_track(r).await?,
-                    name: r.string().await?,
-                    lane: r.string().await?,
+                    name: r.string().await?.into(),
+                    lane: r.string().await?.into(),
                     begin: r.u64().await?,
                     end: if r.boolean().await? {
                         Some(r.u64().await?)
@@ -244,7 +248,8 @@ mod tests {
                         key: format!("attribute{index}"),
                         value: AttributeValue::F64(f64::NAN),
                     })
-                    .collect(),
+                    .collect::<Vec<_>>()
+                    .into(),
                 events: vec![TransactionEvent {
                     id: TransactionRef(1000 + id * 2),
                     generator: (id % 2 == 0).then_some(TrackRef(2)),

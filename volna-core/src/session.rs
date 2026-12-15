@@ -6,9 +6,22 @@ use volna_trace::data::SignalRef;
 use volna_trace::remote::memory::MemoryBudget;
 use volna_trace::session::{
     LoadRequest as TraceRequest, LoadResult as TraceResult, OpenSpec, Session, SignalLoads,
+    TablePreview,
 };
 
 pub enum LoadRequest {
+    Table {
+        track: Traced<volna_trace::data::transactions::TrackRef>,
+        generation: u64,
+        request_id: u64,
+        loader: volna_trace::session::TableLoader,
+    },
+    Upgrade {
+        track: Traced<volna_trace::data::transactions::TrackRef>,
+        generation: u64,
+        request_id: u64,
+        preview: TablePreview,
+    },
     Derived {
         key: crate::computed::Key,
         request: u64,
@@ -98,7 +111,9 @@ impl LoadRequest {
     pub fn remote_id(&self) -> Option<u64> {
         match self {
             Self::Trace(request) => request.remote_id(),
-            Self::Derived { .. }
+            Self::Table { .. }
+            | Self::Upgrade { .. }
+            | Self::Derived { .. }
             | Self::Occupancy { .. }
             | Self::TransactionIndex { .. }
             | Self::Projection { .. }
@@ -116,6 +131,29 @@ impl LoadRequest {
     #[must_use]
     pub fn fail(self, error: anyhow::Error) -> LoadResult {
         match self {
+            Self::Table {
+                track,
+                generation,
+                request_id,
+                ..
+            } => LoadResult::Table {
+                track,
+                generation,
+                request_id,
+                result: Err(error),
+            },
+            Self::Upgrade {
+                track,
+                generation,
+                request_id,
+                ..
+            } => LoadResult::Track {
+                trace: track.trace,
+                track: track.item,
+                generation,
+                request_id,
+                result: Err(error),
+            },
             Self::Derived { key, request, .. } => LoadResult::Derived {
                 key: Box::new(key),
                 request,
@@ -242,6 +280,34 @@ impl LoadRequest {
 
     pub fn perform(self) -> LoadResult {
         match self {
+            Self::Table {
+                track,
+                generation,
+                request_id,
+                loader,
+            } => LoadResult::Table {
+                track,
+                generation,
+                request_id,
+                result: loader.load(),
+            },
+            Self::Upgrade {
+                track,
+                generation,
+                request_id,
+                preview,
+            } => LoadResult::Track {
+                trace: track.trace,
+                track: track.item,
+                generation,
+                request_id,
+                result: preview.upgrade().and_then(|raw| {
+                    crate::data::loaded_tracks::LoadedTrack::prepare(
+                        raw,
+                        preview.rows().memory_budget().as_ref(),
+                    )
+                }),
+            },
             Self::Derived {
                 key,
                 request,
@@ -424,6 +490,12 @@ impl LoadRequest {
 }
 
 pub enum LoadResult {
+    Table {
+        track: Traced<volna_trace::data::transactions::TrackRef>,
+        generation: u64,
+        request_id: u64,
+        result: anyhow::Result<TablePreview>,
+    },
     Derived {
         key: Box<crate::computed::Key>,
         request: u64,

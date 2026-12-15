@@ -220,7 +220,7 @@ pub(crate) fn evaluate_row_sort(
             let mut best: Option<(u64, u32)> = None;
             for (idx, stage) in tx.stages.iter().enumerate() {
                 if stage.lane == primary_lane
-                    && resolved_stages.iter().any(|target| target == &stage.name)
+                    && resolved_stages.iter().any(|target| target == stage.name)
                 {
                     let cand = (stage.begin, idx as u32);
                     if best.is_none_or(|prev| cand < prev) {

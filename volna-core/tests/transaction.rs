@@ -402,7 +402,7 @@ fn pipeline_label_boundary_jump_skips_hidden_stages() {
             .filter(|s| s.lane == primary_lane)
             .map(|s| {
                 (
-                    s.name.clone(),
+                    s.name.to_string(),
                     s.begin,
                     s.end.unwrap_or(tx.end).max(s.begin),
                 )
@@ -740,6 +740,48 @@ fn the_view_reads_identity_timing_lifeline_stages_and_relations() {
             line.starts_with("memory_register\t0\t36\t46\t") && line.contains("payload.miss=true")
         }),
         "{tsv}"
+    );
+}
+
+#[test]
+fn a_child_table_supplies_children_and_labels_to_the_parent_inspector() {
+    let (mut app, session, pipeline) = with_pipeline("pipeline_showcase.vtr", "soc.cpu0.pipeline");
+    let insn = track(session.as_ref(), "soc.cpu0.pipeline.instruction");
+    let load = labelled(session.as_ref(), insn, "80000060: lw   a1, 0(a2)");
+    let read = track(session.as_ref(), "soc.l2.bus.read");
+    let request = child(session.as_ref(), read, load);
+    let panel = show(&mut app, pipeline, insn, load.0);
+    let generator = session
+        .hierarchy()
+        .generators()
+        .iter()
+        .position(|g| g.track == read)
+        .unwrap();
+    app.handle(Command::OpenTable {
+        selected: vec![a(volna_trace::data::Member::Generator(generator))],
+        clicked: None,
+    });
+    let table = app.panels.focused_id();
+    complete_pending(&mut app);
+    let related = view(&app, panel).related;
+    for role in [RefRole::Child, RefRole::Relation { outgoing: true }] {
+        let row = related
+            .rows
+            .iter()
+            .find(|r| r.role == role && r.target.transaction == request)
+            .expect("the child and the causes link should both be visible");
+        assert!(row.loaded);
+        assert_eq!(row.label.as_deref(), Some("read 0x10000020"));
+    }
+    app.handle(Command::Panels(volna_core::panels::PanelsCommand::Close(
+        table,
+    )));
+    assert!(
+        !view(&app, panel)
+            .related
+            .rows
+            .iter()
+            .any(|r| r.role == RefRole::Child)
     );
 }
 
@@ -1093,6 +1135,7 @@ fn a_table_row_is_the_document_selection() {
     let selection = app.doc.selection().unwrap();
     assert_eq!((selection.track, selection.origin), (a(read), table));
     app.handle(Command::ShowTransaction { from: table });
+    complete_pending(&mut app);
     let panel = app.panels.focused_id();
     assert_eq!(view(&app, panel).identity.id, selection.id);
     let other = session_first_other(&app, read, selection.id);

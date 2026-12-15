@@ -1,10 +1,12 @@
-//! Complete immutable transaction data.
+//! Immutable generator rows and complete track indexes.
 
+use crate::remote::memory::{MemoryBudget, Reservation, check_object};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::transactions::{
-    AttributeSummary, AttributeType, Relation, TrackRef, Transaction, TransactionRef,
+    AttributeSummary, AttributeType, AttributeValue, Relation, SharedValue, TrackRef, Transaction,
+    TransactionRef,
 };
 
 struct Coverage {
@@ -30,159 +32,203 @@ pub struct LoadedRelation {
     pub relation: Relation,
 }
 
+/// Time-ordered owner rows shared by table queries. Only complete tracks
+/// include activity IDs, stages and events.
 #[derive(Debug)]
-pub struct LoadedGenerator {
-    // One wire table can outlive the track through independently cached generators.
-    pub(crate) shared_reservation: Option<Arc<crate::remote::memory::Reservation>>,
-    pub(crate) reservation: Option<crate::remote::memory::Reservation>,
+pub struct GeneratorRows {
+    // Attribute storage can outlive either a local preview or a remote track.
+    pub(super) shared_reservation: Option<Arc<Reservation>>,
+    reservation: Option<Reservation>,
     generator: TrackRef,
     transactions: Vec<Transaction>,
     attributes: Vec<AttributeSummary>,
     pub max_duration: u64,
     by_id: HashMap<TransactionRef, (usize, TrackRef)>,
+    children: HashMap<TransactionRef, Vec<TransactionRef>>,
+}
+
+#[derive(Debug)]
+pub struct LoadedGenerator {
+    rows: Arc<GeneratorRows>,
     parents: HashMap<TransactionRef, TransactionLocation>,
     // Resource tracks can display their occupants without loading the owners' full tracks.
     parent_labels: HashMap<TransactionRef, String>,
-    children: HashMap<TransactionLocation, Vec<TransactionRef>>,
     relations: Vec<LoadedRelation>,
     by_endpoint: HashMap<TransactionRef, Vec<u32>>,
     max_end: Vec<u64>,
     leaves: usize,
 }
 
-impl LoadedGenerator {
+fn synchronous<T>(work: impl std::future::Future<Output = T>) -> T {
+    let mut build = std::pin::pin!(work);
+    match std::future::Future::poll(
+        build.as_mut(),
+        &mut std::task::Context::from_waker(std::task::Waker::noop()),
+    ) {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => unreachable!("local index construction never yields"),
+    }
+}
+
+impl GeneratorRows {
     #[must_use]
-    pub fn memory_budget(&self) -> Option<crate::remote::memory::MemoryBudget> {
-        self.reservation
-            .as_ref()
-            .map(super::super::remote::memory::Reservation::budget)
+    pub fn memory_budget(&self) -> Option<MemoryBudget> {
+        self.reservation.as_ref().map(Reservation::budget)
     }
 
-    pub fn resident_bytes(&self) -> u64 {
-        let mut memory = AttributeMemory::new(true);
-        let catalogue = self.attribute_catalogue_bytes();
-        let fixed = catalogue
+    pub(super) fn reserve_table(&mut self, budget: &MemoryBudget) -> anyhow::Result<()> {
+        let mut memory = AttributeMemory::default();
+        let total = self
+            .bytes(&mut memory)
+            .saturating_add(memory.shared_bytes());
+        let mut reservation = budget.reserve_object("a transaction table", total)?;
+        // A preview has no activity. Only the owner attributes survive its replacement.
+        self.shared_reservation = Some(Arc::new(reservation.split(total - self.index_bytes())?));
+        self.reservation = Some(reservation);
+        Ok(())
+    }
+
+    fn index_bytes(&self) -> u64 {
+        self.attribute_catalogue_bytes()
             .saturating_add(
                 (self.transactions.capacity() as u64)
                     .saturating_mul(std::mem::size_of::<Transaction>() as u64),
             )
+            .saturating_add(index_bytes(
+                self.children.capacity(),
+                std::mem::size_of::<TransactionRef>(),
+                self.children.values().map(Vec::capacity).sum(),
+                std::mem::size_of::<TransactionRef>(),
+            ))
             .saturating_add((self.by_id.capacity() as u64).saturating_mul(
                 (std::mem::size_of::<TransactionRef>() + std::mem::size_of::<(usize, TrackRef)>())
                     as u64,
             ))
-            .saturating_add(
-                (self.max_end.capacity() as u64).saturating_mul(std::mem::size_of::<u64>() as u64),
-            )
-            .saturating_add((self.parents.capacity() as u64).saturating_mul(
-                (std::mem::size_of::<TransactionRef>() + std::mem::size_of::<TransactionLocation>())
-                    as u64,
-            ))
-            .saturating_add(
-                (self.relations.capacity() as u64)
-                    .saturating_mul(std::mem::size_of::<LoadedRelation>() as u64),
-            )
-            .saturating_add(index_bytes(
-                self.children.capacity(),
-                std::mem::size_of::<TransactionLocation>(),
-                self.children.values().map(Vec::capacity).sum(),
-                std::mem::size_of::<TransactionRef>(),
-            ))
-            .saturating_add(index_bytes(
-                self.by_endpoint.capacity(),
-                std::mem::size_of::<TransactionRef>(),
-                self.by_endpoint.values().map(Vec::capacity).sum(),
-                std::mem::size_of::<u32>(),
-            ));
-        let transactions =
-            self.transactions.iter().fold(fixed, |bytes, tx| {
-                bytes
-                    .saturating_add(transaction_attributes_bytes(&tx.attributes, &mut memory))
-                    .saturating_add((tx.events.capacity() as u64).saturating_mul(
-                        std::mem::size_of::<super::transactions::TransactionEvent>() as u64,
-                    ))
-                    .saturating_add(tx.events.iter().fold(0, |sum, event| {
-                        sum.saturating_add(event.name.capacity() as u64)
-                            .saturating_add(attributes_bytes(&event.attributes, &mut memory))
-                    }))
-                    .saturating_add((tx.stages.capacity() as u64).saturating_mul(
-                        std::mem::size_of::<super::transactions::TransactionStage>() as u64,
-                    ))
-                    .saturating_add(tx.stages.iter().fold(0, |sum, stage| {
-                        sum.saturating_add(stage.name.capacity() as u64)
-                            .saturating_add(stage.lane.capacity() as u64)
-                            .saturating_add(attributes_bytes(&stage.attributes, &mut memory))
-                    }))
-            });
-        let transactions = transactions.saturating_add(self.parent_labels_bytes());
-        self.relations.iter().fold(transactions, |bytes, edge| {
+    }
+
+    fn bytes<'a>(&'a self, memory: &mut AttributeMemory<'a>) -> u64 {
+        use rayon::prelude::*;
+        let chunk = self
+            .transactions
+            .len()
+            .div_ceil(rayon::current_num_threads())
+            .max(4096);
+        if self.transactions.len() <= chunk {
+            return self
+                .index_bytes()
+                .saturating_add(Self::row_bytes(&self.transactions, memory));
+        }
+        // Count independent row storage in parallel. Shared graphs may span chunks
+        // and relations, so visit their roots only once for the whole generator.
+        let parts: Vec<_> = self
+            .transactions
+            .par_chunks(chunk)
+            .map(|rows| {
+                let mut local = AttributeMemory::default();
+                let bytes = Self::row_bytes(rows, &mut local);
+                (bytes, local.roots)
+            })
+            .collect();
+        parts
+            .into_iter()
+            .fold(self.index_bytes(), |total, (bytes, roots)| {
+                for root in roots {
+                    memory.share(root);
+                }
+                total.saturating_add(bytes)
+            })
+    }
+
+    fn row_bytes<'a>(rows: &'a [Transaction], memory: &mut AttributeMemory<'a>) -> u64 {
+        rows.iter().fold(0u64, |bytes, tx| {
             bytes
-                .saturating_add(edge.relation.kind.capacity() as u64)
-                .saturating_add(attributes_bytes(&edge.relation.attributes, &mut memory))
+                .saturating_add(transaction_attributes_bytes(&tx.attributes, memory))
+                .saturating_add(
+                    (tx.events.capacity() as u64).saturating_mul(std::mem::size_of::<
+                        super::transactions::TransactionEvent,
+                    >() as u64),
+                )
+                .saturating_add(tx.events.iter().fold(0, |sum, event| {
+                    sum.saturating_add(name_bytes(&event.name))
+                        .saturating_add(attributes_bytes(&event.attributes, memory))
+                }))
+                .saturating_add(
+                    (tx.stages.capacity() as u64).saturating_mul(std::mem::size_of::<
+                        super::transactions::TransactionStage,
+                    >() as u64),
+                )
+                .saturating_add(tx.stages.iter().fold(0, |sum, stage| {
+                    sum.saturating_add(name_bytes(&stage.name))
+                        .saturating_add(name_bytes(&stage.lane))
+                        .saturating_add(attributes_bytes(&stage.attributes, memory))
+                }))
         })
     }
 
-    pub fn new(
+    pub(super) fn new(
         generator: TrackRef,
         mut transactions: Vec<Transaction>,
-        parents: HashMap<TransactionRef, TransactionLocation>,
-        relations: Vec<LoadedRelation>,
-        parent_labels: HashMap<TransactionRef, String>,
     ) -> anyhow::Result<Self> {
-        transactions.sort_by_key(|tx| (tx.begin, tx.end, tx.id.0));
-        let mut build = std::pin::pin!(Self::from_sorted(
-            generator,
-            transactions,
-            parents,
-            relations,
-            parent_labels,
-            || std::future::ready(()),
-        ));
-        match std::future::Future::poll(
-            build.as_mut(),
-            &mut std::task::Context::from_waker(std::task::Waker::noop()),
-        ) {
-            std::task::Poll::Ready(result) => result,
-            std::task::Poll::Pending => unreachable!("local index construction never yields"),
-        }
+        use rayon::prelude::*;
+        transactions.par_sort_unstable_by_key(|tx| (tx.begin, tx.end, tx.id.0));
+        synchronous(Self::from_sorted(generator, transactions, || {
+            std::future::ready(())
+        }))
     }
 
-    pub(crate) async fn from_sorted<F: std::future::Future<Output = ()>>(
+    async fn from_sorted<F: std::future::Future<Output = ()>>(
         generator: TrackRef,
         transactions: Vec<Transaction>,
-        parents: HashMap<TransactionRef, TransactionLocation>,
-        relations: Vec<LoadedRelation>,
-        parent_labels: HashMap<TransactionRef, String>,
         mut checkpoint: impl FnMut() -> F,
     ) -> anyhow::Result<Self> {
-        let mut by_id = HashMap::with_capacity(transactions.len());
+        let mut count = transactions.len();
+        for tx in &transactions {
+            checkpoint().await;
+            count += tx.stages.len() + tx.events.len();
+        }
+        let mut by_id = HashMap::with_capacity(count);
+        let mut children = HashMap::<_, Vec<_>>::new();
         let mut previous = None;
         let mut max_duration = 0;
-        let mut attributes: HashMap<&str, Coverage> = HashMap::new();
+        let mut columns = HashMap::new();
+        let mut attributes: Vec<(&str, Coverage)> = Vec::new();
         for (index, tx) in transactions.iter().enumerate() {
             checkpoint().await;
             if tx.status != vtr::Status::Open {
                 max_duration = max_duration.max(tx.end.saturating_sub(tx.begin));
             }
-            for attribute in &tx.attributes {
+            for (position, attribute) in tx.attributes.iter().enumerate() {
                 checkpoint().await;
+                let key = attribute.key.as_str();
                 let kind = AttributeType::of(&attribute.value);
-                attributes
-                    .entry(&attribute.key)
-                    .and_modify(|coverage| {
-                        if coverage.last != index {
-                            coverage.last = index;
-                            coverage.rows += 1;
-                        }
-                        if coverage.value_type != kind {
-                            coverage.value_type = AttributeType::Mixed;
-                        }
+                // Stable field order avoids hashing. Sparse or reordered rows still match by key.
+                let column = if attributes
+                    .get(position)
+                    .is_some_and(|&(name, _)| name == key)
+                {
+                    position
+                } else {
+                    *columns.entry(key).or_insert_with(|| {
+                        attributes.push((
+                            key,
+                            Coverage {
+                                value_type: kind,
+                                first: index,
+                                last: index,
+                                rows: 1,
+                            },
+                        ));
+                        attributes.len() - 1
                     })
-                    .or_insert(Coverage {
-                        value_type: kind,
-                        first: index,
-                        last: index,
-                        rows: 1,
-                    });
+                };
+                let coverage = &mut attributes[column].1;
+                if coverage.last != index {
+                    coverage.last = index;
+                    coverage.rows += 1;
+                }
+                if coverage.value_type != kind {
+                    coverage.value_type = AttributeType::Mixed;
+                }
             }
             let key = (tx.begin, tx.end, tx.id.0);
             anyhow::ensure!(
@@ -199,6 +245,9 @@ impl LoadedGenerator {
                 by_id.insert(tx.id, (index, generator)).is_none(),
                 "duplicate transaction identity"
             );
+            if let Some(parent) = tx.parent {
+                children.entry(parent).or_default().push(tx.id);
+            }
             for (id, source) in tx
                 .events
                 .iter()
@@ -215,6 +264,185 @@ impl LoadedGenerator {
                     "duplicate activity record identity"
                 );
             }
+        }
+        let mut attributes: Vec<_> = attributes
+            .into_iter()
+            .map(|(key, coverage)| AttributeSummary {
+                key: key.to_owned(),
+                value_type: coverage.value_type,
+                example_row: coverage.first,
+                rows: coverage.rows,
+            })
+            .collect();
+        attributes.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        Ok(Self {
+            reservation: None,
+            shared_reservation: None,
+            attributes,
+            max_duration,
+            generator,
+            transactions,
+            by_id,
+            children,
+        })
+    }
+
+    #[must_use]
+    pub fn attribute_catalogue(&self) -> &[AttributeSummary] {
+        &self.attributes
+    }
+
+    pub(crate) fn attribute_catalogue_bytes(&self) -> u64 {
+        (self.attributes.capacity() * std::mem::size_of::<AttributeSummary>()) as u64
+            + self
+                .attributes
+                .iter()
+                .map(|a| a.key.capacity() as u64)
+                .sum::<u64>()
+    }
+
+    #[must_use]
+    pub fn generator(&self) -> TrackRef {
+        self.generator
+    }
+    #[must_use]
+    pub fn transactions(&self) -> &[Transaction] {
+        &self.transactions
+    }
+
+    #[must_use]
+    pub fn children(&self, parent: TransactionRef) -> &[TransactionRef] {
+        self.children.get(&parent).map_or(&[], Vec::as_slice)
+    }
+
+    /// Activity IDs resolve to their owning row, including projected located records.
+    #[must_use]
+    pub fn transaction(&self, id: TransactionRef) -> Option<&Transaction> {
+        self.by_id
+            .get(&id)
+            .map(|&(index, _)| &self.transactions[index])
+    }
+
+    #[must_use]
+    pub fn transaction_ordinal(&self, id: TransactionRef) -> Option<usize> {
+        self.by_id.get(&id).map(|&(index, _)| index)
+    }
+
+    #[must_use]
+    pub fn record_generator(&self, id: TransactionRef) -> Option<TrackRef> {
+        self.by_id.get(&id).map(|&(_, source)| source)
+    }
+}
+
+impl std::ops::Deref for LoadedGenerator {
+    type Target = GeneratorRows;
+    fn deref(&self) -> &GeneratorRows {
+        &self.rows
+    }
+}
+
+impl LoadedGenerator {
+    #[must_use]
+    pub fn rows(&self) -> &Arc<GeneratorRows> {
+        &self.rows
+    }
+
+    pub fn set_reservation(&mut self, reservation: Reservation) -> anyhow::Result<()> {
+        Arc::get_mut(&mut self.rows)
+            .ok_or_else(|| anyhow::anyhow!("generator rows already published"))?
+            .reservation = Some(reservation);
+        Ok(())
+    }
+
+    pub(crate) fn set_shared_reservation(&mut self, reservation: Arc<Reservation>) {
+        Arc::get_mut(&mut self.rows)
+            .expect("unpublished generator")
+            .shared_reservation = Some(reservation);
+    }
+
+    pub fn resident_bytes(&self) -> u64 {
+        let mut memory = AttributeMemory::default();
+        let transactions = self
+            .rows
+            .bytes(&mut memory)
+            .saturating_add(
+                (self.max_end.capacity() as u64).saturating_mul(std::mem::size_of::<u64>() as u64),
+            )
+            .saturating_add((self.parents.capacity() as u64).saturating_mul(
+                (std::mem::size_of::<TransactionRef>() + std::mem::size_of::<TransactionLocation>())
+                    as u64,
+            ))
+            .saturating_add(
+                (self.relations.capacity() as u64)
+                    .saturating_mul(std::mem::size_of::<LoadedRelation>() as u64),
+            )
+            .saturating_add(index_bytes(
+                self.by_endpoint.capacity(),
+                std::mem::size_of::<TransactionRef>(),
+                self.by_endpoint.values().map(Vec::capacity).sum(),
+                std::mem::size_of::<u32>(),
+            ));
+        let transactions = transactions.saturating_add(self.parent_labels_bytes());
+        self.relations
+            .iter()
+            .fold(transactions, |bytes, edge| {
+                bytes
+                    .saturating_add(edge.relation.kind.capacity() as u64)
+                    .saturating_add(attributes_bytes(&edge.relation.attributes, &mut memory))
+            })
+            .saturating_add(memory.shared_bytes())
+    }
+
+    pub fn new(
+        generator: TrackRef,
+        transactions: Vec<Transaction>,
+        parents: HashMap<TransactionRef, TransactionLocation>,
+        relations: Vec<LoadedRelation>,
+        parent_labels: HashMap<TransactionRef, String>,
+    ) -> anyhow::Result<Self> {
+        let rows = GeneratorRows::new(generator, transactions)?;
+        Self::from_rows(rows, parents, relations, parent_labels)
+    }
+
+    pub(super) fn from_rows(
+        rows: GeneratorRows,
+        parents: HashMap<TransactionRef, TransactionLocation>,
+        relations: Vec<LoadedRelation>,
+        parent_labels: HashMap<TransactionRef, String>,
+    ) -> anyhow::Result<Self> {
+        synchronous(Self::finish(
+            rows,
+            parents,
+            relations,
+            parent_labels,
+            || std::future::ready(()),
+        ))
+    }
+
+    pub(crate) async fn from_sorted<F: std::future::Future<Output = ()>>(
+        generator: TrackRef,
+        transactions: Vec<Transaction>,
+        parents: HashMap<TransactionRef, TransactionLocation>,
+        relations: Vec<LoadedRelation>,
+        parent_labels: HashMap<TransactionRef, String>,
+        mut checkpoint: impl FnMut() -> F,
+    ) -> anyhow::Result<Self> {
+        let rows = GeneratorRows::from_sorted(generator, transactions, &mut checkpoint).await?;
+        Self::finish(rows, parents, relations, parent_labels, checkpoint).await
+    }
+
+    async fn finish<F: std::future::Future<Output = ()>>(
+        rows: GeneratorRows,
+        parents: HashMap<TransactionRef, TransactionLocation>,
+        relations: Vec<LoadedRelation>,
+        parent_labels: HashMap<TransactionRef, String>,
+        mut checkpoint: impl FnMut() -> F,
+    ) -> anyhow::Result<Self> {
+        let generator = rows.generator;
+        let transactions = &rows.transactions;
+        let by_id = &rows.by_id;
+        for tx in transactions {
+            checkpoint().await;
             anyhow::ensure!(
                 tx.parent == parents.get(&tx.id).map(|p| p.transaction),
                 "parent location does not match transaction"
@@ -265,13 +493,6 @@ impl LoadedGenerator {
                 );
             }
         }
-        let mut children: HashMap<TransactionLocation, Vec<TransactionRef>> = HashMap::new();
-        for tx in &transactions {
-            checkpoint().await;
-            if let Some(parent) = parents.get(&tx.id) {
-                children.entry(*parent).or_default().push(tx.id);
-            }
-        }
         let mut by_endpoint: HashMap<TransactionRef, Vec<u32>> = HashMap::new();
         for (index, edge) in relations.iter().enumerate() {
             checkpoint().await;
@@ -318,27 +539,10 @@ impl LoadedGenerator {
             checkpoint().await;
             max_end[i] = max_end[i * 2].max(max_end[i * 2 + 1]);
         }
-        let mut attributes: Vec<_> = attributes
-            .into_iter()
-            .map(|(key, coverage)| AttributeSummary {
-                key: key.to_owned(),
-                value_type: coverage.value_type,
-                example_row: coverage.first,
-                rows: coverage.rows,
-            })
-            .collect();
-        attributes.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         Ok(Self {
-            reservation: None,
-            shared_reservation: None,
-            attributes,
-            max_duration,
-            generator,
-            transactions,
-            by_id,
+            rows: Arc::new(rows),
             parents,
             parent_labels,
-            children,
             relations,
             by_endpoint,
             max_end,
@@ -368,9 +572,7 @@ impl LoadedGenerator {
             .attributes
             .iter()
             .find_map(|attr| match (&*attr.key, &attr.value) {
-                ("vtr.label", super::transactions::AttributeValue::Text(text)) => {
-                    Some(text.as_str())
-                }
+                ("vtr.label", AttributeValue::Text(text)) => Some(text.as_str()),
                 _ => None,
             })
             .or_else(|| {
@@ -381,37 +583,12 @@ impl LoadedGenerator {
     }
 
     #[must_use]
-    pub fn attribute_catalogue(&self) -> &[AttributeSummary] {
-        &self.attributes
-    }
-
-    pub(crate) fn attribute_catalogue_bytes(&self) -> u64 {
-        (self.attributes.capacity() * std::mem::size_of::<AttributeSummary>()) as u64
-            + self
-                .attributes
-                .iter()
-                .map(|a| a.key.capacity() as u64)
-                .sum::<u64>()
-    }
-
-    #[must_use]
-    pub fn generator(&self) -> TrackRef {
-        self.generator
-    }
-    #[must_use]
-    pub fn transactions(&self) -> &[Transaction] {
-        &self.transactions
-    }
-    #[must_use]
     pub fn relations(&self) -> &[LoadedRelation] {
         &self.relations
     }
     #[must_use]
     pub fn parent(&self, child: TransactionRef) -> Option<TransactionLocation> {
         self.parents.get(&child).copied()
-    }
-    pub fn children(&self, parent: TransactionLocation) -> &[TransactionRef] {
-        self.children.get(&parent).map_or(&[], Vec::as_slice)
     }
     pub fn relations_of(&self, id: TransactionRef) -> impl Iterator<Item = &LoadedRelation> {
         self.by_endpoint
@@ -420,24 +597,6 @@ impl LoadedGenerator {
             .iter()
             .map(|&index| &self.relations[index as usize])
     }
-    /// Activity IDs resolve to their owning row, including projected located records.
-    #[must_use]
-    pub fn transaction(&self, id: TransactionRef) -> Option<&Transaction> {
-        self.by_id
-            .get(&id)
-            .map(|&(index, _)| &self.transactions[index])
-    }
-
-    #[must_use]
-    pub fn transaction_ordinal(&self, id: TransactionRef) -> Option<usize> {
-        self.by_id.get(&id).map(|&(index, _)| index)
-    }
-
-    #[must_use]
-    pub fn record_generator(&self, id: TransactionRef) -> Option<TrackRef> {
-        self.by_id.get(&id).map(|&(_, source)| source)
-    }
-
     #[must_use]
     pub fn next_boundary(&self, time: u64) -> Option<u64> {
         let next = self.transactions.partition_point(|tx| tx.begin <= time);
@@ -516,11 +675,14 @@ fn index_bytes(entries: usize, key: usize, values: usize, value: usize) -> u64 {
 }
 
 fn transaction_attributes_bytes<'a>(
-    attributes: &'a [super::transactions::TransactionAttribute],
+    attributes: &'a Vec<super::transactions::TransactionAttribute>,
     memory: &mut AttributeMemory<'a>,
 ) -> u64 {
-    let fixed = (attributes.len() as u64)
-        .saturating_mul(std::mem::size_of::<super::transactions::TransactionAttribute>() as u64);
+    let fixed = (attributes.capacity() as u64)
+        .saturating_mul(std::mem::size_of::<super::transactions::TransactionAttribute>() as u64)
+        .saturating_add(
+            (std::mem::size_of_val(attributes) + 2 * std::mem::size_of::<usize>()) as u64,
+        );
     attributes.iter().fold(fixed, |bytes, attribute| {
         bytes
             .saturating_add(attribute.key.capacity() as u64)
@@ -528,14 +690,20 @@ fn transaction_attributes_bytes<'a>(
     })
 }
 
+fn name_bytes(name: &smol_str::SmolStr) -> u64 {
+    if name.is_heap_allocated() {
+        (name.len() + 2 * std::mem::size_of::<usize>()) as u64
+    } else {
+        0
+    }
+}
+
 fn attributes_bytes<'a>(
     attributes: &'a super::transactions::Attributes,
     memory: &mut AttributeMemory<'a>,
 ) -> u64 {
     let fixed = (attributes.capacity() as u64)
-        .saturating_mul(
-            std::mem::size_of::<(String, super::transactions::AttributeValue)>() as u64,
-        );
+        .saturating_mul(std::mem::size_of::<(String, AttributeValue)>() as u64);
     attributes.iter().fold(fixed, |bytes, (key, value)| {
         bytes
             .saturating_add(key.capacity() as u64)
@@ -543,24 +711,35 @@ fn attributes_bytes<'a>(
     })
 }
 
+#[derive(Default)]
 struct AttributeMemory<'a> {
-    include_shared: bool,
-    shared: std::collections::HashSet<*const super::transactions::AttributeValue>,
-    pending: Vec<&'a super::transactions::AttributeValue>,
+    shared: HashSet<*const AttributeValue>,
+    roots: Vec<&'a SharedValue>,
+    pending: Vec<&'a AttributeValue>,
 }
 
 impl<'a> AttributeMemory<'a> {
-    fn new(include_shared: bool) -> Self {
-        Self {
-            include_shared,
-            shared: std::collections::HashSet::new(),
-            pending: Vec::new(),
+    fn share(&mut self, value: &'a SharedValue) {
+        if self.shared.insert(value.as_ptr()) {
+            self.roots.push(value);
         }
     }
 
+    fn shared_bytes(mut self) -> u64 {
+        let mut bytes = 0u64;
+        while let Some(value) = self.roots.pop() {
+            bytes = bytes
+                .saturating_add(
+                    (std::mem::size_of::<AttributeValue>() + 2 * std::mem::size_of::<usize>())
+                        as u64,
+                )
+                .saturating_add(self.value(value));
+        }
+        bytes
+    }
+
     #[inline]
-    fn value(&mut self, value: &'a super::transactions::AttributeValue) -> u64 {
-        use super::transactions::AttributeValue;
+    fn value(&mut self, value: &'a AttributeValue) -> u64 {
         match value {
             AttributeValue::Text(value) => value.capacity() as u64,
             AttributeValue::Bytes(value) => value.capacity() as u64,
@@ -581,8 +760,7 @@ impl<'a> AttributeMemory<'a> {
         }
     }
 
-    fn composite(&mut self, value: &'a super::transactions::AttributeValue) -> u64 {
-        use super::transactions::AttributeValue;
+    fn composite(&mut self, value: &'a AttributeValue) -> u64 {
         let mut bytes = 0u64;
         self.pending.push(value);
         while let Some(value) = self.pending.pop() {
@@ -607,16 +785,7 @@ impl<'a> AttributeMemory<'a> {
                         self.pending.push(value);
                     }
                 }
-                AttributeValue::Shared(value)
-                    if self.include_shared && self.shared.insert(value.as_ptr()) =>
-                {
-                    bytes = bytes.saturating_add(
-                        (std::mem::size_of::<AttributeValue>() + 2 * std::mem::size_of::<usize>())
-                            as u64,
-                    );
-                    self.pending.push(value);
-                }
-                AttributeValue::Shared(_) => (),
+                AttributeValue::Shared(value) => self.share(value),
                 value => bytes = bytes.saturating_add(self.value(value)),
             }
         }
@@ -624,14 +793,38 @@ impl<'a> AttributeMemory<'a> {
     }
 }
 
-pub(super) fn attribute_value_bytes(value: &super::transactions::AttributeValue) -> u64 {
-    AttributeMemory::new(false).value(value)
+pub(super) fn attribute_value_bytes(value: &AttributeValue) -> u64 {
+    AttributeMemory::default().value(value)
 }
 
 #[derive(Clone, Debug)]
 pub struct LoadedTrack {
     pub track: TrackRef,
     pub generators: Vec<Arc<LoadedGenerator>>,
+}
+
+impl LoadedTrack {
+    pub(crate) fn reserve(&mut self, budget: &MemoryBudget) -> anyhow::Result<()> {
+        for generator in &mut self.generators {
+            let generator = Arc::get_mut(generator).ok_or_else(|| {
+                anyhow::anyhow!("new local track unexpectedly shared its generator owner")
+            })?;
+            if generator.reservation.is_some() {
+                continue;
+            }
+            let total = generator.resident_bytes();
+            check_object("a generator", total, budget.object_limit(), "retry")?;
+            let shared = generator
+                .shared_reservation
+                .as_ref()
+                .map_or(0, |r| r.bytes());
+            let additional = total
+                .checked_sub(shared)
+                .ok_or_else(|| anyhow::anyhow!("invalid shared attribute charge"))?;
+            generator.set_reservation(budget.reserve(additional)?)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -648,7 +841,7 @@ mod tests {
             status: Status::Ok,
             kind: SpanKind::Producer,
             parent: None,
-            attributes: vec![],
+            attributes: Default::default(),
             events: vec![],
             stages: vec![],
         }
@@ -656,7 +849,7 @@ mod tests {
 
     #[test]
     fn catalogue_includes_late_keys_merges_types_and_points_to_sorted_examples() {
-        use crate::data::transactions::{AttributeValue, TransactionAttribute};
+        use crate::data::transactions::TransactionAttribute;
         let mut late = tx(2, 500, 510);
         late.attributes = vec![
             TransactionAttribute {
@@ -667,7 +860,8 @@ mod tests {
                 key: "mixed".into(),
                 value: AttributeValue::Text("text".into()),
             },
-        ];
+        ]
+        .into();
         let mut early = tx(1, 1, 2);
         early.attributes = vec![
             TransactionAttribute {
@@ -678,7 +872,8 @@ mod tests {
                 key: "a.map".into(),
                 value: AttributeValue::Map(vec![("nested".into(), AttributeValue::Null)]),
             },
-        ];
+        ]
+        .into();
         let loaded = LoadedGenerator::new(
             TrackRef(1),
             vec![late, early],

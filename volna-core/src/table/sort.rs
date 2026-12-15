@@ -1,9 +1,9 @@
 //! Typed row ordering over in-memory source ordinals, never formatted cells.
 
 use super::columns::{CellValue, TransactionColumn, attributes as column_attributes};
-use crate::data::loaded_tracks::LoadedGenerator;
 use std::cmp::Ordering;
 use std::sync::Arc;
+use volna_trace::data::loaded_tracks::GeneratorRows;
 use volna_trace::data::transactions::AttributeValue;
 use volna_trace::data::{SignalHistory, value_view::ValueView};
 
@@ -15,7 +15,7 @@ pub struct Sort {
 
 #[derive(Clone)]
 pub(super) enum Source {
-    Generator(Arc<LoadedGenerator>, TransactionColumn),
+    Generator(Arc<GeneratorRows>, TransactionColumn),
     Signals {
         histories: Vec<Arc<dyn SignalHistory>>,
         axis: Option<Arc<[u64]>>,

@@ -929,6 +929,7 @@ fn repeated_instruction_references_load_as_typed_descriptions_and_keep_dynamic_m
 #[test]
 fn loaded_tracks_retain_shared_bytes_after_close_and_charge_the_description_once() {
     use vtr::Value;
+    const ROWS: u64 = 8192;
     let directory = tempfile::tempdir().unwrap();
     let retained = |length: usize| {
         let path = directory.path().join(format!("shared-{length}.vtr"));
@@ -940,7 +941,7 @@ fn loaded_tracks_retain_shared_bytes_after_close_and_charge_the_description_once
         let source = writer
             .transactions::<()>(SourceOptions::new("instructions", None), "INSTRUCTION")
             .unwrap();
-        for time in 0..128 {
+        for time in 0..ROWS {
             writer.advance_time(time).unwrap();
             let tx = writer.begin(source, &(), None).unwrap();
             writer
@@ -954,8 +955,9 @@ fn loaded_tracks_retain_shared_bytes_after_close_and_charge_the_description_once
             session.load_track(TrackRef(source.id())).unwrap()
         };
         let generator = &loaded.generators[0];
-        assert_eq!(generator.transactions().len(), 128);
-        for row in generator.transactions() {
+        let rows = generator.transactions();
+        assert_eq!(rows.len(), ROWS as usize);
+        for row in [&rows[0], &rows[rows.len() - 1]] {
             let value = row
                 .attributes
                 .iter()
@@ -972,5 +974,5 @@ fn loaded_tracks_retain_shared_bytes_after_close_and_charge_the_description_once
     let small = retained(16);
     let large = retained(64 * 1024);
     assert!(large > small);
-    assert!(large - small <= 2 * 64 * 1024);
+    assert!(large - small <= 64 * 1024);
 }

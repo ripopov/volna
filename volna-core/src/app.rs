@@ -935,7 +935,7 @@ impl App {
                 self.sync_transaction_analysis();
                 self.changed();
             }
-            Some(Delivered::Track) => {
+            Some(Delivered::Track { replaced }) => {
                 for pipeline in self.panels.pipelines_mut() {
                     pipeline.refresh(&self.doc);
                 }
@@ -946,7 +946,13 @@ impl App {
                     waves.fit_lanes(doc);
                 }
                 for table in self.panels.iter_mut().filter_map(|p| p.kind.table_mut()) {
+                    if let Some(previous) = &replaced {
+                        table.upgrade(&self.doc, previous);
+                    }
                     table.refresh(&self.doc);
+                }
+                if let Some(previous) = replaced {
+                    crate::background::retire(previous);
                 }
                 for (_, model) in self.panels.transactions_mut() {
                     model.refresh_parents(&mut self.doc);
@@ -1290,8 +1296,10 @@ impl App {
         }
         self.panels.sync_timeline_dividers();
         self.activity.prune(self.doc.traces());
-        if !pointer {
+        if !pointer || (press && self.panels.has_cursor_records()) {
             self.sync_lane_tracks();
+        }
+        if !pointer {
             self.sync_analog_summaries();
         } else if press {
             self.sync_group_summaries();
@@ -2100,6 +2108,12 @@ impl App {
             return CursorRecordsState::Hidden;
         };
         let Some(source) = self.doc.resident_generator(track) else {
+            if matches!(
+                self.doc.track(track),
+                Some(crate::document::TrackLoadState::Failed(_))
+            ) {
+                return CursorRecordsState::Unavailable;
+            }
             return CursorRecordsState::Preparing;
         };
         if source.points().is_some() {
@@ -3078,13 +3092,18 @@ impl App {
         if self.lane_tracks.0 != generation {
             self.lane_tracks = (generation, HashSet::default());
         }
-        let wanted: std::collections::HashSet<Traced<TrackRef>> = self
+        let mut wanted: std::collections::HashSet<Traced<TrackRef>> = self
             .panels
             .iter()
             .filter_map(|panel| panel.kind.waves())
             .flat_map(|waves| waves.items().iter().map(|e| &e.row))
             .filter_map(WaveRow::lane_track)
             .collect();
+        if self.panels.cursor_records_visible()
+            && let Some((track, _, _)) = self.cursor_panel_context()
+        {
+            wanted.insert(track);
+        }
         let held = &mut self.lane_tracks.1;
         if *held == wanted {
             return;

@@ -30,7 +30,7 @@ impl RowOrder {
 impl Drop for RowOrder {
     fn drop(&mut self) {
         if let Some(query) = self.query.take() {
-            super::query::retire(query);
+            crate::background::retire(query);
         }
     }
 }
@@ -55,6 +55,14 @@ pub(super) struct RowSelection {
 }
 
 impl RowSelection {
+    pub fn use_generator(&mut self, rows: &Arc<volna_trace::data::loaded_tracks::GeneratorRows>) {
+        if let Some((order, _)) = &mut self.base
+            && let Some(query) = &mut order.query
+        {
+            Arc::make_mut(query).use_generator(rows);
+        }
+    }
+
     pub fn clear(&mut self) {
         *self = Self {
             explicit: true,

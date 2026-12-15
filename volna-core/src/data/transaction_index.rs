@@ -267,7 +267,7 @@ mod tests {
             },
             kind: SpanKind::Unspecified,
             parent: None,
-            attributes: vec![],
+            attributes: Default::default(),
             events: vec![],
             stages: vec![],
         }

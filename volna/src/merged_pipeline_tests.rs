@@ -1123,7 +1123,7 @@ fn gpu_trace_right_click_stage_cell_opens_order_and_source_context_menu(cx: &mut
                     if let Some(ctx) = p.cell_context_at(&ws.app.doc, pt)
                         && ctx.stage_name.as_deref() == Some(st.name.as_str())
                     {
-                        return (pt, st.name.clone());
+                        return (pt, st.name.to_string());
                     }
                 }
             }

@@ -252,7 +252,7 @@ impl TrackPayload {
                     "transaction attribute catalogue",
                     generator.attribute_catalogue_bytes(),
                 )?;
-                generator.reservation = Some(reservation);
+                generator.set_reservation(reservation)?;
             }
             result.push(Arc::new(generator));
         }

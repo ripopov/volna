@@ -739,6 +739,15 @@ impl Panels {
             .any(|panel| panel.kind.is_cursor_records())
     }
 
+    pub(crate) fn cursor_records_visible(&self) -> bool {
+        self.has_cursor_records()
+            && self
+                .layout
+                .visible()
+                .iter()
+                .any(|id| self.panels[id].kind.is_cursor_records())
+    }
+
     #[must_use]
     pub fn get(&self, id: PanelId) -> Option<&Panel> {
         self.panels.get(&id)
