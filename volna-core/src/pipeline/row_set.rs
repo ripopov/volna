@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::{
     activity::Activity,
-    occupancy::{RowIndex, TransactionTable, raster_source, raster_source_filtered},
+    occupancy::{ActivityRows, RowIndex, TransactionTable, raster_source, raster_source_filtered},
     order::{RowOrder, RowSortMeta, evaluate_row_sort},
     raster::PixelMap,
     stages::{StageAnchorFilter, StageVisibility, activity_target_score, tx_overlaps_view},
@@ -36,6 +36,13 @@ pub struct RowStream {
 struct RowEntry {
     stream: u32,
     ordinal: u32,
+}
+
+#[derive(Clone)]
+enum FocusRows {
+    Original,
+    Reordered(Vec<u32>),
+    Unindexed,
 }
 
 type Fingerprint = Vec<(usize, TraceId, usize)>;
@@ -169,8 +176,17 @@ impl PrepareRows {
             self.version,
         );
         if let Some(r) = &mut reservation {
+            let row_numbers = rows
+                .reverse
+                .iter()
+                .chain(rows.focus_rows.iter().filter_map(|rows| match rows {
+                    FocusRows::Reordered(selected) => Some(selected),
+                    _ => None,
+                }))
+                .map(Vec::capacity)
+                .sum::<usize>();
             let kept = rows.entries.capacity() * size_of::<RowEntry>()
-                + rows.reverse.iter().map(Vec::capacity).sum::<usize>() * size_of::<u32>()
+                + row_numbers * size_of::<u32>()
                 + rows.sort_meta.capacity() * size_of::<RowSortMeta>();
             r.shrink(r.bytes() - kept as u64)?;
         }
@@ -195,7 +211,7 @@ pub(crate) struct MergedRows {
     entries: Vec<RowEntry>,
     sort_meta: Vec<RowSortMeta>,
     reverse: Vec<Vec<u32>>,
-    reverse_monotonic: Vec<bool>,
+    focus_rows: Vec<FocusRows>,
     stream_begin_bounds: Vec<Option<(u64, u64)>>,
     index: Option<RowIndex>,
     visible_index: Option<FilteredIndex>,
@@ -313,7 +329,7 @@ impl MergedRows {
                 entries: Vec::new(),
                 sort_meta: Vec::new(),
                 reverse: Vec::new(),
-                reverse_monotonic: Vec::new(),
+                focus_rows: Vec::new(),
                 stream_begin_bounds: Vec::new(),
                 index: None,
                 visible_index: None,
@@ -344,7 +360,7 @@ impl MergedRows {
                 entries: Vec::new(),
                 sort_meta: Vec::new(),
                 reverse: Vec::new(),
-                reverse_monotonic: vec![true],
+                focus_rows: vec![FocusRows::Original],
                 stream_begin_bounds: vec![bounds],
                 index: None,
                 visible_index: None,
@@ -412,7 +428,7 @@ impl MergedRows {
                 RowIndex::build_sync(&table, budget)
             };
             let len = entries.len();
-            let reverse_monotonic = vec![true; streams.len()];
+            let focus_rows = vec![FocusRows::Original; streams.len()];
             return Self {
                 reservation: None,
                 fingerprint,
@@ -425,7 +441,7 @@ impl MergedRows {
                 entries,
                 sort_meta: Vec::new(),
                 reverse,
-                reverse_monotonic,
+                focus_rows,
                 stream_begin_bounds,
                 index,
                 visible_index: None,
@@ -512,20 +528,6 @@ impl MergedRows {
             reverse[row.stream as usize][row.ordinal as usize] = merged_row as u32;
         }
 
-        let reverse_monotonic: Vec<bool> = reverse
-            .iter()
-            .map(|rev| {
-                let mut prev: Option<u32> = None;
-                for &row in rev {
-                    if row == HIDDEN_ROW || prev.is_some_and(|p| row <= p) {
-                        return false;
-                    }
-                    prev = Some(row);
-                }
-                true
-            })
-            .collect();
-
         let index = if entries.is_empty() {
             None
         } else {
@@ -535,6 +537,31 @@ impl MergedRows {
             };
             RowIndex::build_sync(&table, budget)
         };
+        // The sort buffer has been released. Its reservation covers the extra
+        // row numbers needed only when generator order cannot serve focus queries.
+        let mut focus_rows: Vec<_> = reverse
+            .iter()
+            .map(|rev| {
+                if streams.len() == 1 || (!rev.contains(&HIDDEN_ROW) && rev.is_sorted()) {
+                    FocusRows::Original
+                } else if index.is_none() {
+                    FocusRows::Unindexed
+                } else {
+                    let visible = rev.iter().filter(|&&row| row != HIDDEN_ROW).count();
+                    FocusRows::Reordered(Vec::with_capacity(visible))
+                }
+            })
+            .collect();
+        if focus_rows
+            .iter()
+            .any(|rows| matches!(rows, FocusRows::Reordered(_)))
+        {
+            for (row, entry) in entries.iter().enumerate() {
+                if let FocusRows::Reordered(selected) = &mut focus_rows[entry.stream as usize] {
+                    selected.push(row as u32);
+                }
+            }
+        }
         let len = entries.len();
         Self {
             reservation: None,
@@ -548,7 +575,7 @@ impl MergedRows {
             entries,
             sort_meta,
             reverse,
-            reverse_monotonic,
+            focus_rows,
             stream_begin_bounds,
             index,
             visible_index: None,
@@ -1015,7 +1042,7 @@ impl RowSet<'_> {
             if let Some(index) = &g.row_index {
                 let mut result = index.activity_mapped(
                     g.as_ref(),
-                    |i| i,
+                    ActivityRows::All(0),
                     None,
                     stage_filter,
                     view,
@@ -1079,7 +1106,7 @@ impl RowSet<'_> {
         if let Some(index) = &inner.index {
             let mut result = index.activity_mapped(
                 &table,
-                |i| i,
+                ActivityRows::All(0),
                 sort_meta,
                 stage_filter,
                 view,
@@ -1154,7 +1181,7 @@ impl RowSet<'_> {
         if inner.len == 0 {
             return Activity::default();
         }
-        if inner.uses_direct_stream() {
+        if inner.streams.len() == 1 {
             return if inner.streams[0].source_index == source_index {
                 self.activity(view, visible, anchor, follow_sort_key, stage_filter)
             } else {
@@ -1180,19 +1207,39 @@ impl RowSet<'_> {
             let g = &stream.generator;
             let records = g.transactions();
             let rev = &inner.reverse[s];
-            if inner.reverse_monotonic[s]
-                && let Some(index) = &g.row_index
-            {
-                let part = index.activity_mapped(
+            let merged_activity = |selected: &[u32]| {
+                inner.index.as_ref().map(|index| {
+                    index.activity_mapped(
+                        &MergedTable {
+                            streams: &inner.streams,
+                            entries: &inner.entries,
+                        },
+                        ActivityRows::Subset(selected),
+                        sort_meta,
+                        stage_filter,
+                        view,
+                        visible.clone(),
+                        anchor,
+                        center,
+                    )
+                })
+            };
+            let indexed = match (&inner.focus_rows[s], &g.row_index) {
+                (FocusRows::Original, Some(index)) => Some(index.activity_mapped(
                     g.as_ref(),
-                    |ord| rev[ord] as usize,
+                    ActivityRows::Stream(rev),
                     sort_meta,
                     stage_filter,
                     view,
                     visible.clone(),
                     anchor,
                     center,
-                );
+                )),
+                (FocusRows::Original, None) => merged_activity(rev),
+                (FocusRows::Reordered(selected), _) => merged_activity(selected),
+                (FocusRows::Unindexed, _) => None,
+            };
+            if let Some(part) = indexed {
                 combined.above += part.above;
                 combined.visible += part.visible;
                 combined.below += part.below;
@@ -1973,7 +2020,6 @@ mod tests {
         for (order, resolved) in orders {
             let indexed = MergedRows::build(streams.clone(), &order, &resolved, "0", None);
             assert!(indexed.index.is_some());
-            assert!(indexed.reverse_monotonic.iter().any(|&m| !m));
             let unindexed =
                 MergedRows::build(streams.clone(), &order, &resolved, "0", Some(&zero_budget));
             assert!(unindexed.index.is_none());

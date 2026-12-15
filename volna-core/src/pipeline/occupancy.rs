@@ -481,7 +481,7 @@ impl RowIndex {
     ) -> Activity {
         self.activity_mapped(
             records,
-            |i| offset + i,
+            ActivityRows::All(offset),
             None,
             None,
             view,
@@ -497,10 +497,10 @@ impl RowIndex {
     /// when `stage_filter` is `Some`, hidden primary-lane stages are ignored in favor of the
     /// first visible primary-lane stage.
     #[expect(clippy::too_many_arguments, reason = "internal query parameters")]
-    pub(crate) fn activity_mapped<T: TransactionTable + ?Sized, M: Fn(usize) -> usize>(
+    pub(super) fn activity_mapped<T: TransactionTable + ?Sized>(
         &self,
         records: &T,
-        row_map: M,
+        row_map: ActivityRows<'_>,
         sort_meta: Option<&[RowSortMeta]>,
         stage_filter: Option<StageAnchorFilter<'_>>,
         view: Viewport,
@@ -596,11 +596,11 @@ impl RowIndex {
         }
     }
 
-    fn count_activity<T: TransactionTable + ?Sized, M: Fn(usize) -> usize>(
+    fn count_activity<T: TransactionTable + ?Sized>(
         &self,
         i: usize,
         rows: Range<usize>,
-        query: &ActivityQuery<'_, T, M>,
+        query: &ActivityQuery<'_, T>,
         out: &mut Activity,
     ) {
         let records = query.records;
@@ -613,8 +613,12 @@ impl RowIndex {
         if rows.start >= end || tree_lo > view.end || tree_hi < view.start {
             return;
         }
-        let first = (query.row_map)(rows.start);
-        let last_row = (query.row_map)(end - 1);
+        let ranks = query.row_map.ranks(rows.start..end);
+        if ranks.is_empty() {
+            return;
+        }
+        let first = query.row_map.panel_row(ranks.start);
+        let last_row = query.row_map.panel_row(ranks.end - 1);
         let last = last_row + 1;
         let zone = if last as f64 <= visible.start {
             0
@@ -628,23 +632,23 @@ impl RowIndex {
         if zone != 3 && node.max_begin as f64 <= view.end && node.min_end as f64 >= view.start {
             match zone {
                 0 => {
-                    out.above += end - rows.start;
+                    out.above += ranks.len();
                     out.nearest_above =
                         Some(out.nearest_above.map_or(last_row, |p| p.max(last_row)));
                 }
-                1 => out.visible += end - rows.start,
+                1 => out.visible += ranks.len(),
                 _ => {
-                    out.below += end - rows.start;
+                    out.below += ranks.len();
                     out.nearest_below = Some(out.nearest_below.map_or(first, |p| p.min(first)));
                 }
             }
         } else if i >= self.leaves {
-            for idx in rows.start..end {
-                let tx = &*records.geometry(idx);
+            for rank in ranks {
+                let tx = &*records.geometry(query.row_map.record(rank));
                 if !tx_overlaps_view(tx, view) {
                     continue;
                 }
-                let row = (query.row_map)(idx);
+                let row = query.row_map.panel_row(rank);
                 if row as f64 + 1.0 <= visible.start {
                     out.above += 1;
                     out.nearest_above = Some(out.nearest_above.map_or(row, |p| p.max(row)));
@@ -662,11 +666,11 @@ impl RowIndex {
         }
     }
 
-    fn target_bound<T: TransactionTable + ?Sized, M: Fn(usize) -> usize>(
+    fn target_bound<T: TransactionTable + ?Sized>(
         &self,
         i: usize,
         rows: &Range<usize>,
-        query: &ActivityQuery<'_, T, M>,
+        query: &ActivityQuery<'_, T>,
     ) -> TargetScore {
         let records = query.records;
         let view = query.view;
@@ -679,8 +683,12 @@ impl RowIndex {
         if rows.start >= end || tree_lo > view.end || tree_hi < view.start {
             return NO_TARGET;
         }
-        let first = (query.row_map)(rows.start);
-        let last_row = (query.row_map)(end - 1);
+        let ranks = query.row_map.ranks(rows.start..end);
+        if ranks.is_empty() {
+            return NO_TARGET;
+        }
+        let first = query.row_map.panel_row(ranks.start);
+        let last_row = query.row_map.panel_row(ranks.end - 1);
         let distance = if query.stage_filter.is_some() {
             // Every primary-lane stage begin and fallback timestamp lies within
             // `[min(min_begin, begin), max(max_end, end)]`, so this bounds every leaf score.
@@ -702,20 +710,23 @@ impl RowIndex {
         (0, distance, row_distance, first)
     }
 
-    fn nearest<T: TransactionTable + ?Sized, M: Fn(usize) -> usize>(
+    fn nearest<T: TransactionTable + ?Sized>(
         &self,
         i: usize,
         rows: Range<usize>,
-        query: &ActivityQuery<'_, T, M>,
+        query: &ActivityQuery<'_, T>,
         best: &mut TargetScore,
     ) {
         if i >= self.leaves {
-            for idx in rows.start..rows.end.min(query.records.len()) {
-                let tx = &*query.records.geometry(idx);
+            for rank in query
+                .row_map
+                .ranks(rows.start..rows.end.min(query.records.len()))
+            {
+                let tx = &*query.records.geometry(query.row_map.record(rank));
                 if !tx_overlaps_view(tx, query.view) {
                     continue;
                 }
-                let row = (query.row_map)(idx);
+                let row = query.row_map.panel_row(rank);
                 let score = activity_target_score(
                     row,
                     tx,
@@ -774,9 +785,44 @@ impl RowIndex {
 type TargetScore = (u8, f64, f64, usize);
 const NO_TARGET: TargetScore = (u8::MAX, f64::INFINITY, f64::INFINITY, usize::MAX);
 
-struct ActivityQuery<'a, T: TransactionTable + ?Sized, M: Fn(usize) -> usize> {
+#[derive(Clone, Copy)]
+pub(super) enum ActivityRows<'a> {
+    All(usize),
+    /// Generator index, with ordinals mapped to increasing panel rows.
+    Stream(&'a [u32]),
+    /// Merged index, restricted to a sorted list of panel rows.
+    Subset(&'a [u32]),
+}
+
+impl ActivityRows<'_> {
+    fn ranks(self, rows: Range<usize>) -> Range<usize> {
+        match self {
+            Self::Subset(selected) => {
+                let rank = |row| selected.partition_point(|&r| (r as usize) < row);
+                rank(rows.start)..rank(rows.end)
+            }
+            _ => rows,
+        }
+    }
+
+    fn record(self, rank: usize) -> usize {
+        match self {
+            Self::Subset(selected) => selected[rank] as usize,
+            _ => rank,
+        }
+    }
+
+    fn panel_row(self, rank: usize) -> usize {
+        match self {
+            Self::All(offset) => offset + rank,
+            Self::Stream(rows) | Self::Subset(rows) => rows[rank] as usize,
+        }
+    }
+}
+
+struct ActivityQuery<'a, T: TransactionTable + ?Sized> {
     records: &'a T,
-    row_map: M,
+    row_map: ActivityRows<'a>,
     sort_meta: Option<&'a [RowSortMeta]>,
     stage_filter: Option<StageAnchorFilter<'a>>,
     view: Viewport,
@@ -1208,12 +1254,32 @@ mod tests {
             start: 0.0,
             end: 100_000.0,
         };
+        let odd_rows: Vec<_> = (1..10_000).step_by(2).collect();
+        let focused = index.activity_mapped(
+            &table,
+            ActivityRows::Subset(&odd_rows),
+            None,
+            None,
+            view,
+            5000.0..6000.0,
+            98_000.0,
+            5500.0,
+        );
+        assert_eq!(focused.target, Some(9799));
+        assert_eq!(focused.nearest_above, Some(4999));
+        assert_eq!(focused.nearest_below, Some(6001));
+        assert_eq!(
+            (focused.above, focused.visible, focused.below),
+            (2500, 500, 2000)
+        );
+        assert!(table.reads.get() < 512);
+
         for stage_filter in [None, filter] {
             for target in [5000, 9800, 100] {
                 table.reads.set(0);
                 let act = index.activity_mapped(
                     &table,
-                    |i| i,
+                    ActivityRows::All(0),
                     None,
                     stage_filter,
                     view,

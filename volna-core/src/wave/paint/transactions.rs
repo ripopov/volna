@@ -99,13 +99,11 @@ pub(super) fn paint(
                 let left = waves.left() + waves.width() * x as f32 / columns as f32;
                 let w = waves.width() / columns as f32;
                 let rect = Rect::from_xywh(left, top, w, bar_h);
-                let candidates = row.window(a, a + pixel_time);
-                if let Some(status) = row.activity(a, a + pixel_time) {
-                    push_horizontal_run(&mut batches[batch(status)].dense, rect);
-                }
-                if let Some(&ordinal) = candidates.last()
-                    && outlined != Some(ordinal)
-                {
+                let Some((ordinal, status)) = row.sample(a, a + pixel_time) else {
+                    continue;
+                };
+                push_horizontal_run(&mut batches[batch(status)].dense, rect);
+                if outlined != Some(ordinal) {
                     outlined = Some(ordinal);
                     let tx = &records[ordinal];
                     let xa = x_of(tx.begin);

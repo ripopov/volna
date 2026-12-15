@@ -16,9 +16,14 @@ struct Span {
     end: u64,
 }
 
+// One timestamp per eight ordinals bounds random reads into the transaction
+// array during dense rendering, at one byte per transaction.
+const BLOCK: usize = 8;
+
 #[derive(Debug, Default)]
 struct RowData {
     ordinals: Vec<usize>,
+    block_last_begin: Vec<u64>,
     errors: Vec<Span>,
     aborted: Vec<Span>,
 }
@@ -29,25 +34,29 @@ pub struct TransactionRow<'a> {
 }
 
 impl<'a> TransactionRow<'a> {
+    fn partition_begins(&self, before: impl Fn(u64) -> bool) -> usize {
+        let block = self
+            .data
+            .block_last_begin
+            .partition_point(|&time| before(time));
+        let start = block * BLOCK;
+        let end = (start + BLOCK).min(self.data.ordinals.len());
+        start + self.data.ordinals[start..end].partition_point(|&i| before(self.records[i].begin))
+    }
+
     #[must_use]
     pub fn window(&self, start: f64, end: f64) -> &'a [usize] {
         let first = self
             .data
             .ordinals
             .partition_point(|&i| (self.records[i].end as f64) < start);
-        let last = self
-            .data
-            .ordinals
-            .partition_point(|&i| self.records[i].begin as f64 <= end);
+        let last = self.partition_begins(|time| time as f64 <= end);
         &self.data.ordinals[first.min(last)..last]
     }
 
     #[must_use]
     pub fn at(&self, time: u64) -> Option<usize> {
-        let end = self
-            .data
-            .ordinals
-            .partition_point(|&i| self.records[i].begin <= time);
+        let end = self.partition_begins(|begin| begin <= time);
         let i = *self.data.ordinals.get(end.checked_sub(1)?)?;
         let tx = &self.records[i];
         (time < tx.end || time == tx.begin && tx.begin == tx.end).then_some(i)
@@ -55,22 +64,25 @@ impl<'a> TransactionRow<'a> {
 
     #[must_use]
     pub fn activity(&self, start: f64, end: f64) -> Option<Status> {
-        let last = self
-            .data
-            .ordinals
-            .partition_point(|&i| (self.records[i].begin as f64) < end);
+        self.sample(start, end).map(|(_, status)| status)
+    }
+
+    /// Returns the last overlapping ordinal and the highest-priority pixel status.
+    pub(crate) fn sample(&self, start: f64, end: f64) -> Option<(usize, Status)> {
+        let last = self.partition_begins(|time| (time as f64) < end);
         let ordinal = *self.data.ordinals.get(last.checked_sub(1)?)?;
         let tx = &self.records[ordinal];
         if !(tx.end as f64 > start || tx.begin == tx.end && tx.begin as f64 >= start) {
             return None;
         }
-        Some(if intersects(&self.data.errors, start, end) {
+        let status = if intersects(&self.data.errors, start, end) {
             Status::Error
         } else if intersects(&self.data.aborted, start, end) {
             Status::Aborted
         } else {
             tx.status
-        })
+        };
+        Some((ordinal, status))
     }
 }
 
@@ -128,6 +140,7 @@ impl TransactionIndex {
         for count in &counts {
             rows.push(RowData {
                 ordinals: storage.vec(count[0])?,
+                block_last_begin: storage.vec(count[0] / BLOCK)?,
                 errors: storage.vec(count[1])?,
                 aborted: storage.vec(count[2])?,
             });
@@ -143,6 +156,9 @@ impl TransactionIndex {
             boundaries.extend([tx.begin, tx.end]);
             let row = &mut rows[source.sub_row(ordinal)];
             row.ordinals.push(ordinal);
+            if row.ordinals.len().is_multiple_of(BLOCK) {
+                row.block_last_begin.push(tx.begin);
+            }
             let spans = match tx.status {
                 Status::Error => Some(&mut row.errors),
                 Status::Aborted => Some(&mut row.aborted),
@@ -200,6 +216,7 @@ impl TransactionIndex {
                 .iter()
                 .map(|row| {
                     row.ordinals.capacity() * size_of::<usize>()
+                        + row.block_last_begin.capacity() * size_of::<u64>()
                         + (row.errors.capacity() + row.aborted.capacity()) * size_of::<Span>()
                 })
                 .sum::<usize>()) as u64

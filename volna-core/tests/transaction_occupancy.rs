@@ -145,6 +145,33 @@ fn binned_activity_preserves_short_late_spans_and_handles_coincident_boundaries(
 }
 
 #[test]
+fn cursor_and_pixel_activity_agree_across_a_dense_row_with_gaps() {
+    let index = loaded(
+        (0..101)
+            .map(|id| record(id, id * 10, id * 10 + 7))
+            .collect(),
+    );
+    let row = index.row(0).unwrap();
+    for (time, ordinal, status) in [
+        (69, None, None),
+        (70, Some(7), Some(Status::Error)),
+        (76, Some(7), Some(Status::Error)),
+        (77, None, None),
+        (80, Some(8), Some(Status::Ok)),
+        (999, None, None),
+        (1000, Some(100), Some(Status::Ok)),
+        (1007, None, None),
+    ] {
+        assert_eq!(row.at(time), ordinal, "cursor at {time}");
+        assert_eq!(
+            row.activity(time as f64, (time + 1) as f64),
+            status,
+            "pixel at {time}"
+        );
+    }
+}
+
+#[test]
 fn row_activity_preserves_gaps_and_point_errors_at_boundaries() {
     let index = loaded(vec![
         record(7, 0, 10),
