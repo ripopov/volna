@@ -145,7 +145,7 @@ impl Navigator {
         let mut normal = Vec::with_capacity(self.samples * 2);
         let mut aborted = Vec::new();
         for sample in 0..self.samples {
-            let Some((_, tx)) = set.get(self.row(sample)) else {
+            let Some((_, tx)) = set.header(self.row(sample)) else {
                 continue;
             };
             let band = self.band(sample);

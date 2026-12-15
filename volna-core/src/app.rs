@@ -765,6 +765,13 @@ impl App {
         for w in self.panels.iter_mut().filter_map(|p| p.kind.waves_mut()) {
             w.sync_projections(&self.projections);
         }
+        for panel in self.panels.iter_mut() {
+            let Some(model) = panel.kind.pipeline_mut() else {
+                continue;
+            };
+            model.sync_selected_detail(&mut self.doc);
+            requests.extend(model.prepare_rows(panel.id, &self.doc));
+        }
         requests.extend(self.doc.take_requests());
         {
             let budget = self.viewer_memory_budget();
@@ -880,6 +887,22 @@ impl App {
     }
 
     pub fn deliver(&mut self, mut result: LoadResult) {
+        if let LoadResult::Pipeline {
+            panel,
+            work,
+            result,
+        } = result
+        {
+            if let Some(model) = self.panels.pipeline_mut(panel) {
+                model.accept_rows(&self.doc, &work, result);
+                self.initialize_pipelines();
+                self.sync_transaction_analysis();
+                self.changed();
+            } else {
+                crate::background::retire((work, result));
+            }
+            return;
+        }
         if let LoadResult::Derived {
             key,
             request,
@@ -944,6 +967,7 @@ impl App {
                 let Self { panels, doc, .. } = self;
                 for waves in panels.iter_mut().filter_map(|p| p.kind.waves_mut()) {
                     waves.fit_lanes(doc);
+                    waves.finish_pending_reveal(doc, Instant::now());
                 }
                 for table in self.panels.iter_mut().filter_map(|p| p.kind.table_mut()) {
                     if let Some(previous) = &replaced {
@@ -2107,9 +2131,9 @@ impl App {
         let Some((track, time, selected)) = self.cursor_panel_context() else {
             return CursorRecordsState::Hidden;
         };
-        let Some(source) = self.doc.resident_generator(track) else {
+        let Some(source) = self.doc.index_generator(track) else {
             if matches!(
-                self.doc.track(track),
+                self.doc.pipeline_track(track),
                 Some(crate::document::TrackLoadState::Failed(_))
             ) {
                 return CursorRecordsState::Unavailable;
@@ -2144,7 +2168,7 @@ impl App {
     }
 
     fn cursor_select(&mut self, track: Traced<TrackRef>, id: TransactionRef, time: u64) {
-        let Some(generator) = self.doc.resident_generator(track) else {
+        let Some(generator) = self.doc.index_generator(track) else {
             return;
         };
         let Some(ordinal) = generator.transaction_ordinal(id) else {
@@ -2190,7 +2214,7 @@ impl App {
             && let Some((track, _, _)) = self.cursor_panel_context()
             && let Some(source) = self
                 .doc
-                .resident_generator(track)
+                .index_generator(track)
                 .filter(|source| source.points().is_none())
         {
             wanted.insert(track, source);
@@ -2293,16 +2317,8 @@ impl App {
             created
         };
         self.panel_command(PanelsCommand::Focus(target));
-        let lifetime = self.doc.resident_generator(track).and_then(|generator| {
-            let tx = generator.transaction(id)?;
-            Some((tx.begin, tx.end))
-        });
-        let Self { panels, doc, .. } = self;
-        if let Some(waves) = panels.waves_mut(target) {
-            waves.reveal_transaction(doc, track, id);
-            if let Some((begin, end)) = lifetime {
-                waves.nav.reveal_record(doc, begin, end, now);
-            }
+        if let Some(waves) = self.panels.waves_mut(target) {
+            waves.show_transaction(&mut self.doc, track, id, now);
         }
         self.changed();
     }
@@ -3101,6 +3117,7 @@ impl App {
             .collect();
         if self.panels.cursor_records_visible()
             && let Some((track, _, _)) = self.cursor_panel_context()
+            && !self.doc.has_pipeline_projection(track)
         {
             wanted.insert(track);
         }

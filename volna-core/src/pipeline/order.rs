@@ -258,7 +258,7 @@ pub(crate) fn evaluate_row_sort(
 /// Detect whether the active window shows batched same-source `tx.begin` bursts and, if so,
 /// suggest an early high-coverage primary-lane stage that breaks those bursts cleanly.
 pub(crate) fn detect_batch_suggestion(
-    samples: &[(usize, &Transaction)],
+    samples: &[(usize, impl std::ops::Deref<Target = Transaction>)],
     palette: &StagePalette,
     options: &[StageOrderOption],
 ) -> Option<String> {
@@ -270,8 +270,8 @@ pub(crate) fn detect_batch_suggestion(
     }
 
     let mut begin_buckets: HashMap<(usize, u64), usize> = HashMap::new();
-    for &(source, tx) in samples {
-        *begin_buckets.entry((source, tx.begin)).or_insert(0) += 1;
+    for (source, tx) in samples {
+        *begin_buckets.entry((*source, tx.begin)).or_insert(0) += 1;
     }
     let in_burst: usize = begin_buckets
         .values()
@@ -290,14 +290,14 @@ pub(crate) fn detect_batch_suggestion(
         }
         stage_buckets.clear();
         let mut matched = 0usize;
-        for &(source, tx) in samples {
+        for (source, tx) in samples {
             if let Some(st) = tx
                 .stages
                 .iter()
                 .find(|s| s.lane == palette.primary_lane() && s.name == opt.name)
             {
                 matched += 1;
-                *stage_buckets.entry((source, st.begin)).or_insert(0) += 1;
+                *stage_buckets.entry((*source, st.begin)).or_insert(0) += 1;
             }
         }
         if matched * 100 < samples.len() * 40 {

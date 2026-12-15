@@ -1089,8 +1089,14 @@ fn opening_a_pipeline_loads_the_track_once_and_paints_cells() {
         panic!("loaded")
     };
     assert_eq!(set.len(), 40);
-    assert_eq!(PipelineModel::label(set.get(0).unwrap().1), "00001000: op0");
-    assert_eq!(PipelineModel::label(set.get(1).unwrap().1), "00001004: op1");
+    assert_eq!(
+        PipelineModel::label(&set.get(0).unwrap().1),
+        "00001000: op0"
+    );
+    assert_eq!(
+        PipelineModel::label(&set.get(1).unwrap().1),
+        "00001004: op1"
+    );
     assert_eq!(p.palette().names(), STAGES);
     let fills: Vec<_> = STAGES
         .iter()
@@ -6108,6 +6114,45 @@ fn revealing_a_selection_when_a_table_first_appears_requests_a_redraw() {
     );
 }
 
+#[test]
+fn hiding_unmatched_rows_can_leave_an_empty_pipeline_until_order_is_reset() {
+    use volna_core::pipeline::{
+        RowOrder, RowOrderCommand, RowOrderMode, StageVisibilityCommand, UnmatchedPolicy,
+    };
+
+    let session = fixture(20_000);
+    let track = a(generator_track(session.as_ref(), &["cpu", "thread0"]));
+    let mut app = App::new();
+    app.set_session(session);
+    app.handle(Command::OpenPipeline { track });
+    let panel = app.panels.focused_id();
+    complete_pending(&mut app);
+    app.handle(Command::PipelineStageVisibility(
+        panel,
+        StageVisibilityCommand::Toggle("F".into()),
+    ));
+    app.handle(Command::PipelineOrder(
+        panel,
+        RowOrderCommand::Set(RowOrder {
+            mode: RowOrderMode::Stages {
+                stages: vec!["retire".into()],
+            },
+            unmatched: UnmatchedPolicy::Hide,
+            ..RowOrder::default()
+        }),
+    ));
+    complete_pending(&mut app);
+    assert!(
+        matches!(app.panels.pipeline(panel).unwrap().rows(&app.doc), Rows::Ready(rows) if rows.is_empty())
+    );
+    app.handle(Command::PipelineOrder(panel, RowOrderCommand::Reset));
+    complete_pending(&mut app);
+    assert_eq!(
+        app.panels.pipeline(panel).unwrap().row_count(&app.doc),
+        20_000
+    );
+}
+
 // User scenario: an engineer hides `F` (and then hides all primary stages `F`, `D`, `X`) in a
 // pipeline panel with normal, flushed, and overlay stages, checking both dark and light themes.
 // Requirement: hidden primary-lane stages stay in layout at heavily dimmed opacity with no cell
@@ -7052,4 +7097,42 @@ fn pipeline_initializes_when_its_inherited_signal_clock_arrives_after_the_track(
     let width = f64::from(pipeline.last_layout().cells.width());
     let pixels_per_cycle = pipeline.nav.viewport(&app.doc).px_per_unit(width) * 8.0;
     assert!((pixels_per_cycle - 18.0).abs() < 1e-6);
+}
+
+#[test]
+fn hiding_a_stage_keeps_the_scrolled_rows_in_view_with_follow_off() {
+    use volna_core::pipeline::{FollowActivity, StageVisibilityCommand};
+    let (mut app, _, _, panel) = opened(20_000);
+    complete_pending(&mut app);
+    let theme = Theme::one_dark();
+    frame(&mut app, panel, &theme);
+    let model = app.panels.pipeline_mut(panel).unwrap();
+    model.follow = FollowActivity::Off;
+    model.rows.set(RowView {
+        top: 500.0,
+        row_px: 20.0,
+    });
+    frame(&mut app, panel, &theme);
+    let visible = |app: &App| {
+        app.panels
+            .pipeline(panel)
+            .unwrap()
+            .last_layout()
+            .row_range
+            .clone()
+    };
+    let before = visible(&app);
+    assert_eq!(before.start, 500);
+    app.handle(Command::PipelineStageVisibility(
+        panel,
+        StageVisibilityCommand::Toggle("F".into()),
+    ));
+    let pending = app.take_requests();
+    frame(&mut app, panel, &theme);
+    for request in pending {
+        app.deliver(request.perform());
+    }
+    complete_pending(&mut app);
+    frame(&mut app, panel, &theme);
+    assert_eq!(visible(&app), before);
 }

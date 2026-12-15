@@ -19,13 +19,13 @@ use crate::data::Translator;
 use crate::document::{Document, TxSelection};
 use crate::geometry::{Modifiers, MouseButton, Point, point};
 use crate::history::{Before, Edit, History, MergeKey, RowSelection, count};
-use crate::nav::NavState;
 pub use crate::nav::{Link, LinkDim};
+use crate::nav::{NavState, PendingReveal};
 use crate::panels::PanelId;
 use crate::selection;
 use crate::theme::Theme;
 use crate::trace::{TraceId, Traced};
-use volna_trace::data::transactions::TrackRef;
+use volna_trace::data::transactions::{TrackRef, TransactionRef};
 use volna_trace::data::{Member, SignalHistory, SignalRef, SignalShape, VarId};
 
 pub const ZOOM_RANGE_MIN_PX: f32 = 4.0;
@@ -1145,6 +1145,7 @@ pub struct WaveModel {
     pub(crate) overlaid_ranges: std::collections::HashMap<usize, super::overlaid::Ranges>,
     layout: WaveLayout,
     reveal_row: Option<usize>,
+    pending_reveal: Option<PendingReveal>,
     revision: u64,
 }
 
@@ -1231,6 +1232,7 @@ impl WaveModel {
             overlaid_ranges: HashMap::default(),
             layout: WaveLayout::default(),
             reveal_row: None,
+            pending_reveal: None,
             revision: 0,
         }
     }
@@ -1245,6 +1247,7 @@ impl WaveModel {
         self.selected.clear();
         self.anchor = None;
         self.scroll_y = 0.0;
+        self.pending_reveal = None;
         self.reveal_row = None;
         self.menu = None;
         self.drag = None;
@@ -1572,6 +1575,7 @@ impl WaveModel {
     }
 
     pub(crate) fn detach_rows(&mut self) {
+        self.pending_reveal = None;
         self.reveal_row = None;
         for entry in &mut self.items {
             entry.row = entry.row.detached();
@@ -3676,6 +3680,40 @@ impl WaveModel {
     )> {
         self.lane_pick(doc, row, p)
             .map(|(track, id, _)| (track, id))
+    }
+
+    pub(crate) fn show_transaction(
+        &mut self,
+        doc: &mut Document,
+        track: Traced<TrackRef>,
+        id: TransactionRef,
+        now: Instant,
+    ) {
+        self.pending_reveal = Some(self.nav.request_reveal(doc, track, id));
+        self.finish_pending_reveal(doc, now);
+    }
+
+    pub(crate) fn finish_pending_reveal(&mut self, doc: &mut Document, now: Instant) {
+        let Some(request) = self.pending_reveal.take() else {
+            return;
+        };
+        if !request.is_current(&self.nav, doc) {
+            return;
+        }
+        let PendingReveal { track, id, .. } = request;
+        if matches!(
+            doc.track(track),
+            Some(crate::document::TrackLoadState::Loading)
+        ) {
+            self.pending_reveal = Some(request);
+            return;
+        }
+        if self.reveal_transaction(doc, track, id)
+            && let Some(generator) = doc.resident_generator(track)
+            && let Some(tx) = generator.transaction(id)
+        {
+            self.nav.reveal_record(doc, tx.begin, tx.end, now);
+        }
     }
 
     pub fn reveal_transaction(

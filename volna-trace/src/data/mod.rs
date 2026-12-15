@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod history;
 pub mod loaded_tracks;
+pub mod pipeline;
 pub mod sizes;
 pub mod source;
 pub mod transactions;
@@ -10,6 +11,7 @@ pub mod value;
 pub mod value_view;
 pub mod vtr_source;
 mod vtr_transactions;
+mod vtr_values;
 
 pub use activity::{
     AUTOMATIC_ACTIVITY_MEMORY, ActivityBuildInfo, ActivityIndex, ActivityLoadPolicy,

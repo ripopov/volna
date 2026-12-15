@@ -488,39 +488,37 @@ fn gpu_trace_selection_dependency_arrows_and_reveal_record_work_across_merged_ro
 
     // Find a merged row whose transaction has an intra-warp depends_on relation in the same panel,
     // plus a distant target transaction from a different warp slot.
-    let (dep_row, dep_track, dep_id, distant_row, distant_track, distant_id) = host
+    let reader = vtr::Reader::open(gpu_trace_path()).unwrap();
+    let (dep_row, dep_track, dep_id, producer_row, distant_row, distant_track, distant_id) = host
         .update(&mut vcx, |ws, _, _| {
+            use volna_trace::data::transactions::TransactionRef;
             let p = ws.app.panels.pipeline(panel).unwrap();
             let Rows::Ready(set) = p.rows(&ws.app.doc) else {
                 panic!("rows should be Ready");
             };
-            let mut dep = None;
-            for r in 0..set.len() {
-                let (_, trace, tx) = set.get_with_trace(r).unwrap();
-                let traced = Traced::new(trace, tx.generator);
-                if let Some(generator) = ws.app.doc.resident_generator(traced)
-                    && generator.relations_of(tx.id).any(|edge| {
-                        edge.from_generator
-                            .and_then(|g| set.row_of(trace, g, edge.relation.from))
-                            .is_some()
-                            && edge
-                                .to_generator
-                                .and_then(|g| set.row_of(trace, g, edge.relation.to))
-                                .is_some()
-                    })
-                {
-                    dep = Some((r, traced, tx.id));
-                    break;
-                }
-            }
-            let (dep_row, dep_track, dep_id) =
-                dep.expect("GPU trace should contain depends_on relations");
+            let dep_track = p.sources[0].track.track().unwrap();
+            let row = |id| set.row_of(dep_track.trace, dep_track.item, TransactionRef(id));
+            let mut dependency = None;
+            reader
+                .scan_relations(|edge| {
+                    if reader.string(edge.kind).unwrap() == "depends_on"
+                        && let (Some(from), Some(to)) = (row(edge.source), row(edge.destination))
+                    {
+                        dependency = Some((from, TransactionRef(edge.source), to));
+                        return false;
+                    }
+                    true
+                })
+                .unwrap();
+            let (dep_row, dep_id, producer_row) =
+                dependency.expect("a dependency within the first warp");
             let far_idx = (set.len() * 3 / 4).min(set.len() - 1);
             let (_, far_trace, far_tx) = set.get_with_trace(far_idx).unwrap();
             (
                 dep_row,
                 dep_track,
                 dep_id,
+                producer_row,
                 far_idx,
                 Traced::new(far_trace, far_tx.generator),
                 far_tx.id,
@@ -529,11 +527,20 @@ fn gpu_trace_selection_dependency_arrows_and_reveal_record_work_across_merged_ro
         .unwrap();
 
     // Select the instruction with relations and reveal it.
-    host.update(&mut vcx, |ws, _, _| {
+    host.update(&mut vcx, |ws, window, cx| {
         ws.app.doc.navigation.animation = volna_core::settings::Animation::Off;
+        ws.dispatch(
+            Command::SelectTransaction {
+                panel,
+                track: dep_track,
+                id: dep_id,
+                cursor: None,
+            },
+            Some(window),
+            cx,
+        );
         let now = volna_core::Instant::now();
         let p = ws.app.panels.pipeline_mut(panel).unwrap();
-        assert!(p.select_row(&mut ws.app.doc, panel, dep_row));
         let sel = ws.app.doc.selection().expect("selection set");
         assert_eq!(sel.track, dep_track);
         assert_eq!(sel.id, dep_id);
@@ -543,7 +550,18 @@ fn gpu_trace_selection_dependency_arrows_and_reveal_record_work_across_merged_ro
     .unwrap();
     pump_frames(&mut vcx, 2);
 
-    // Verify painting renders the selected row & relation arrows cleanly.
+    host.update(&mut vcx, |ws, window, cx| {
+        let inspector = ws.app.panels.first_free_transaction().unwrap();
+        ws.dispatch(
+            Command::Panels(volna_core::panels::PanelsCommand::Close(inspector)),
+            Some(window),
+            cx,
+        );
+    })
+    .unwrap();
+    pump_frames(&mut vcx, 2);
+
+    // Dependency arrows remain visible after closing the inspector.
     host.update(&mut vcx, |ws, _, _| {
         let p = ws.app.panels.pipeline(panel).unwrap();
         assert!(
@@ -551,8 +569,29 @@ fn gpu_trace_selection_dependency_arrows_and_reveal_record_work_across_merged_ro
             "revealed row {dep_row} should be inside visible row_range {:?}",
             p.last_layout().row_range
         );
+        let layout = p.last_layout();
+        let center = |row| layout.row_y(row) + layout.rows.row_px * 0.5;
+        let (from, to) = (center(dep_row), center(producer_row));
+        let theme = volna_core::Theme::one_dark();
+        let scene = ws
+            .app
+            .render_panel(panel, &theme, &mut volna_core::scene::MonoMeasure);
+        assert!(
+            scene.prims.iter().any(|prim| matches!(prim,
+                volna_core::scene::Prim::Lines { segments, color, .. }
+                    if *color == theme.tx_relation_out
+                        && segments.iter().any(|[a, b]| a.y == from && b.y == to)
+            )),
+            "selected instruction should point to its producer"
+        );
     })
     .unwrap();
+
+    host.update(&mut vcx, |ws, window, cx| {
+        ws.dispatch(Command::ShowTransaction { from: panel }, Some(window), cx);
+    })
+    .unwrap();
+    pump_frames(&mut vcx, 2);
 
     // Now reveal a distant transaction via Command::SelectTransaction + Command::RevealTransaction
     // (simulating navigating from the Record details / Table panel).
@@ -667,8 +706,9 @@ fn gpu_trace_undo_redo_split_and_single_source_downgrade_keep_tracks_consistent(
         assert_eq!(p.sources[0].track.track(), Some(w0));
         assert_eq!(p.sources[1].track.track(), Some(w1));
         assert!(
-            ws.app.doc.track(w2).is_none(),
-            "undoing Add must release the added track"
+            p.sources
+                .iter()
+                .all(|source| source.track.track() != Some(w2))
         );
 
         // Redo Add -> w2 retained again.
@@ -711,9 +751,11 @@ fn gpu_trace_undo_redo_split_and_single_source_downgrade_keep_tracks_consistent(
 
     // Isolate w1, then remove w2 and w1 down to sole w0 -> w0 must become visible & unfocused.
     host.update(&mut vcx, |ws, window, cx| {
-        assert!(ws.app.doc.track(w0).is_some());
-        assert!(ws.app.doc.track(w1).is_some());
-        assert!(ws.app.doc.track(w2).is_some());
+        let p = ws.app.panels.pipeline(panel).unwrap();
+        for (index, track) in [w0,w1,w2].into_iter().enumerate() {
+            assert_eq!(p.sources[index].track.track(), Some(track));
+            assert!(matches!(p.source_status(&ws.app.doc,index), SourceLoadStatus::Ready { count } if count > 0));
+        }
         ws.dispatch(
             Command::PipelineSources(panel, PipelineSourceCommand::Isolate(1)),
             Some(window),
@@ -742,9 +784,12 @@ fn gpu_trace_undo_redo_split_and_single_source_downgrade_keep_tracks_consistent(
         );
         assert_eq!(p.focused_source, None);
         assert_eq!(p.focus_style, FocusStyle::Dim);
-        assert!(ws.app.doc.track(w0).is_some());
-        assert!(ws.app.doc.track(w1).is_none());
-        assert!(ws.app.doc.track(w2).is_none());
+        assert_eq!(p.sources[0].track.track(), Some(w0));
+        let Rows::Ready(set) = p.rows(&ws.app.doc) else {
+            panic!("remaining warp should still be loaded")
+        };
+        assert!(!set.is_empty());
+        assert!((0..set.len()).all(|i| set.get(i).unwrap().1.generator == w0.item));
     })
     .unwrap();
 }
@@ -1110,7 +1155,7 @@ fn gpu_trace_right_click_stage_cell_opens_order_and_source_context_menu(cx: &mut
                     if st.lane != primary {
                         continue;
                     }
-                    let se = volna_core::pipeline::PipelineModel::stage_end(tx, st);
+                    let se = volna_core::pipeline::PipelineModel::stage_end(&tx, st);
                     if se <= st.begin {
                         continue;
                     }
@@ -1173,7 +1218,7 @@ fn gpu_trace_right_click_stage_cell_opens_order_and_source_context_menu(cx: &mut
                     if st.lane != primary {
                         continue;
                     }
-                    let se = volna_core::pipeline::PipelineModel::stage_end(tx, st);
+                    let se = volna_core::pipeline::PipelineModel::stage_end(&tx, st);
                     let mid_t = f64::midpoint(st.begin as f64, se as f64);
                     if se <= st.begin || mid_t <= vp.start || mid_t >= vp.end {
                         continue;

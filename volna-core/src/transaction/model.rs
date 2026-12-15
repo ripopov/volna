@@ -37,6 +37,10 @@ impl Retime for ShownRecord {
 }
 
 impl ShownRecord {
+    fn key(&self) -> Option<(Traced<TrackRef>, TransactionRef)> {
+        Some((self.track.track()?, self.id))
+    }
+
     #[must_use]
     pub fn selection(&self, origin: crate::panels::PanelId) -> Option<TxSelection> {
         Some(TxSelection {
@@ -97,7 +101,7 @@ pub struct TransactionModel {
     selected_stage: Option<TransactionRef>,
     pin_before: Before<(bool, Option<ShownRecord>)>,
     radix_before: Before<BTreeMap<String, Radix>>,
-    retained: Option<Traced<TrackRef>>,
+    retained: Option<(Traced<TrackRef>, TransactionRef)>,
     attached: bool,
     refused: Option<String>,
     budget: MemoryBudget,
@@ -202,7 +206,7 @@ impl TransactionModel {
             "Attribute is no longer available."
         );
         let generator = doc
-            .resident_generator(track)
+            .record_generator(track, shown.id)
             .ok_or_else(|| anyhow::anyhow!("Record is not loaded."))?;
         let tx = generator
             .transaction(shown.id)
@@ -246,11 +250,11 @@ impl TransactionModel {
         if self.shown() != shown.as_ref() {
             self.selected_stage = None;
         }
-        let track = self.shown().and_then(|r| r.track.track());
+        let track = self.shown().and_then(ShownRecord::key);
         if !self.hold(doc, track)
-            && let Some(track) = self.retained.take()
+            && let Some((track, id)) = self.retained.take()
         {
-            doc.release_track(track);
+            doc.release_record(track, id);
         }
     }
 
@@ -379,9 +383,9 @@ impl TransactionModel {
         if self.refused.is_some() {
             return Ok(());
         }
-        if let Some(track) = self.shown().and_then(|shown| shown.track.track()) {
-            doc.retain_track(track)?;
-            self.retained = Some(track);
+        if let Some((track, id)) = self.shown().and_then(ShownRecord::key) {
+            doc.retain_record(track, id)?;
+            self.retained = Some((track, id));
         }
         Ok(())
     }
@@ -391,8 +395,8 @@ impl TransactionModel {
             return;
         }
         self.parents.clear(doc);
-        if let Some(track) = self.retained.take() {
-            doc.release_track(track);
+        if let Some((track, id)) = self.retained.take() {
+            doc.release_record(track, id);
         }
         self.attached = false;
     }
@@ -404,23 +408,27 @@ impl TransactionModel {
         self.reservation = None;
     }
 
-    fn hold(&mut self, doc: &mut Document, track: Option<Traced<TrackRef>>) -> bool {
+    fn hold(
+        &mut self,
+        doc: &mut Document,
+        track: Option<(Traced<TrackRef>, TransactionRef)>,
+    ) -> bool {
         if !self.attached || self.retained == track {
             return true;
         }
-        if let Some(track) = track
-            && doc.retain_track(track).is_err()
+        if let Some((track, id)) = track
+            && doc.retain_record(track, id).is_err()
         {
             return false;
         }
-        if let Some(previous) = std::mem::replace(&mut self.retained, track) {
-            doc.release_track(previous);
+        if let Some((previous, id)) = std::mem::replace(&mut self.retained, track) {
+            doc.release_record(previous, id);
         }
         true
     }
 
     fn show(&mut self, doc: &mut Document, record: ShownRecord) -> bool {
-        if self.shown() == Some(&record) || !self.hold(doc, record.track.track()) {
+        if self.shown() == Some(&record) || !self.hold(doc, record.key()) {
             return false;
         }
         self.parents.clear(doc);
@@ -440,7 +448,7 @@ impl TransactionModel {
     }
 
     fn step(&mut self, doc: &mut Document, panel: crate::panels::PanelId, cursor: usize) -> bool {
-        let Some(track) = self.history.get(cursor).map(|r| r.track.track()) else {
+        let Some(track) = self.history.get(cursor).map(ShownRecord::key) else {
             return false;
         };
         if !self.hold(doc, track) {
@@ -506,14 +514,14 @@ impl TransactionModel {
         let Some(track) = shown.track.track() else {
             return TxPanelState::Missing;
         };
-        match doc.track(track) {
+        match doc.record_state(track, shown.id) {
             Some(TrackLoadState::Loading) => return TxPanelState::Loading,
             Some(TrackLoadState::Failed(error)) => return TxPanelState::Failed(error.clone()),
             _ => {}
         }
         match super::view::view(doc, track, shown.id, self.selected_stage, &self.prefs) {
             Some(view) => TxPanelState::Ready(Box::new(view)),
-            None if doc.track(track).is_none() => TxPanelState::Loading,
+            None if doc.record_state(track, shown.id).is_none() => TxPanelState::Loading,
             None => TxPanelState::Missing,
         }
     }
@@ -559,7 +567,7 @@ impl TransactionModel {
     #[must_use]
     pub fn lifetime(&self, doc: &Document) -> Option<(u64, u64)> {
         let shown = self.shown()?;
-        let generator = doc.resident_generator(shown.track.track()?)?;
+        let generator = doc.record_generator(shown.track.track()?, shown.id)?;
         let tx = generator.transaction(shown.id)?;
         Some((tx.begin, tx.end))
     }
@@ -588,7 +596,7 @@ impl TransactionModel {
                 else {
                     return false;
                 };
-                if doc.resident_generator(track).is_none() {
+                if doc.record_generator(track, id).is_none() {
                     return false;
                 }
                 self.parents.start(doc, &self.budget, track, id);
@@ -700,7 +708,7 @@ impl TransactionModel {
             }
             TransactionCommand::SelectStage(id) => {
                 let Some(begin) = self.shown().and_then(|shown| {
-                    doc.resident_generator(shown.track.track()?)?
+                    doc.record_generator(shown.track.track()?, shown.id)?
                         .transaction(shown.id)?
                         .stages
                         .iter()

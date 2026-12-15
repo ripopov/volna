@@ -1,6 +1,7 @@
 //! Cached time-interleaved k-way merge and interval-indexed queries over one or more immutable
 //! transaction generators.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::Range;
@@ -18,7 +19,7 @@ use crate::{
     wave::viewport::Viewport,
 };
 use volna_trace::{
-    data::transactions::{Status, TrackRef, Transaction, TransactionRef},
+    data::transactions::{Status, TrackRef, Transaction, TransactionRef, TransactionStage},
     remote::memory::MemoryBudget,
 };
 
@@ -56,6 +57,23 @@ impl TransactionTable for MergedTable<'_> {
         self.entries.len()
     }
 
+    fn stage_times(
+        &self,
+        index: usize,
+    ) -> impl Iterator<Item = (&TransactionStage, u64, Option<u64>)> {
+        let entry = self.entries[index];
+        self.streams[entry.stream as usize]
+            .generator
+            .pipeline_stage_times(entry.ordinal as usize)
+    }
+
+    fn geometry(&self, index: usize) -> Cow<'_, Transaction> {
+        let entry = self.entries[index];
+        self.streams[entry.stream as usize]
+            .generator
+            .pipeline_row(entry.ordinal as usize)
+    }
+
     fn get(&self, index: usize) -> &Transaction {
         let entry = self.entries[index];
         &self.streams[entry.stream as usize].generator.transactions()[entry.ordinal as usize]
@@ -64,7 +82,7 @@ impl TransactionTable for MergedTable<'_> {
 
 enum FilteredIndexState {
     Ready(RowIndex),
-    Refused { available_bytes: u64 },
+    Refused { available_bytes: usize },
 }
 
 struct FilteredIndex {
@@ -73,10 +91,100 @@ struct FilteredIndex {
     state: FilteredIndexState,
 }
 
+#[derive(Clone, Copy)]
+struct Staged {
+    sort_key: u64,
+    unmatched: u8,
+    secondary_key: u64,
+    tx_end: u64,
+    stream: u32,
+    ordinal: u32,
+    sort_stage: u32,
+}
+
+pub struct PrepareRows {
+    pub(super) streams: Vec<RowStream>,
+    pub(super) order: RowOrder,
+    pub(super) stages: Vec<String>,
+    pub(super) lane: String,
+    pub(super) visibility: StageVisibility,
+    pub(super) budget: Option<MemoryBudget>,
+    pub(super) version: u64,
+}
+
+pub struct PreparedRows(pub(super) MergedRows);
+
+impl PrepareRows {
+    pub(crate) fn build(
+        &self,
+        reuse: Option<Box<PreparedRows>>,
+    ) -> anyhow::Result<Box<PreparedRows>> {
+        if let Some(mut rows) = reuse {
+            rows.0
+                .sync_visible_index(&self.visibility, &self.lane, self.budget.as_ref());
+            return Ok(rows);
+        }
+        let total: usize = self
+            .streams
+            .iter()
+            .map(|s| s.generator.transactions().len())
+            .sum();
+        anyhow::ensure!(
+            total < HIDDEN_ROW as usize,
+            "Too many rows in this pipeline"
+        );
+        let direct = self.order.is_start() && self.streams.len() == 1;
+        let retained = if direct {
+            0
+        } else {
+            size_of::<RowEntry>()
+                + size_of::<u32>()
+                + if self.order.is_start() {
+                    0
+                } else {
+                    size_of::<RowSortMeta>()
+                }
+        };
+        let scratch = if self.order.is_start() {
+            0
+        } else {
+            size_of::<Staged>()
+        };
+        let mut reservation = self
+            .budget
+            .as_ref()
+            .map(|budget| {
+                budget.reserve_object(
+                    "the pipeline row order",
+                    (total as u64) * (retained + scratch) as u64,
+                )
+            })
+            .transpose()?;
+        let mut rows = MergedRows::build_with_version(
+            self.streams.clone(),
+            &self.order,
+            &self.stages,
+            &self.lane,
+            self.budget.as_ref(),
+            self.version,
+        );
+        if let Some(r) = &mut reservation {
+            let kept = rows.entries.capacity() * size_of::<RowEntry>()
+                + rows.reverse.iter().map(Vec::capacity).sum::<usize>() * size_of::<u32>()
+                + rows.sort_meta.capacity() * size_of::<RowSortMeta>();
+            r.shrink(r.bytes() - kept as u64)?;
+        }
+        rows.reservation = reservation;
+        rows.sync_visible_index(&self.visibility, &self.lane, self.budget.as_ref());
+        Ok(Box::new(PreparedRows(rows)))
+    }
+}
+
 /// Cached static k-way merge or stage-ordered permutation across the active visible generators
 /// of a pipeline panel.
 #[derive(Default)]
 pub(crate) struct MergedRows {
+    reservation: Option<volna_trace::remote::memory::Reservation>,
     fingerprint: Fingerprint,
     order: RowOrder,
     resolved_stages: Vec<String>,
@@ -140,25 +248,25 @@ impl MergedRows {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.fingerprint.clear();
-        self.order = RowOrder::default();
-        self.resolved_stages.clear();
-        self.primary_lane.clear();
-        self.streams.clear();
-        self.generators.clear();
-        self.generator_ptrs.clear();
-        self.entries.clear();
-        self.sort_meta.clear();
-        self.reverse.clear();
-        self.reverse_monotonic.clear();
-        self.stream_begin_bounds.clear();
-        self.index = None;
-        self.visible_index = None;
-        self.min_begin = u64::MAX;
-        self.max_begin = 0;
-        self.unmatched_count = 0;
-        self.len = 0;
-        self.version = self.version.wrapping_add(1);
+        *self = Self {
+            version: self.version.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+
+    // Visibility does not affect the permutation. Transfer its reservation
+    // with the rows instead of sorting again under a reduced budget.
+    pub(super) fn take_for_preparation(&mut self, work: &PrepareRows) -> Option<Box<PreparedRows>> {
+        let previous = std::mem::replace(
+            self,
+            Self {
+                version: work.version,
+                ..Self::default()
+            },
+        );
+        previous
+            .matches(&work.streams, &work.order, &work.stages, &work.lane)
+            .then(|| Box::new(PreparedRows(previous)))
     }
 
     pub(crate) fn build(
@@ -194,6 +302,7 @@ impl MergedRows {
 
         if streams.is_empty() {
             return Self {
+                reservation: None,
                 fingerprint,
                 order: stored_order,
                 resolved_stages: stored_stages,
@@ -224,6 +333,7 @@ impl MergedRows {
                 .zip(txs.last())
                 .map(|(first, last)| (first.begin, last.begin));
             return Self {
+                reservation: None,
                 fingerprint,
                 order: stored_order,
                 resolved_stages: stored_stages,
@@ -304,6 +414,7 @@ impl MergedRows {
             let len = entries.len();
             let reverse_monotonic = vec![true; streams.len()];
             return Self {
+                reservation: None,
                 fingerprint,
                 order: stored_order,
                 resolved_stages: stored_stages,
@@ -327,17 +438,6 @@ impl MergedRows {
         }
 
         // General non-Start RowOrder permutation across 1 or more streams.
-        #[derive(Clone, Copy)]
-        struct Staged {
-            sort_key: u64,
-            unmatched: u8,
-            secondary_key: u64,
-            tx_end: u64,
-            stream: u32,
-            ordinal: u32,
-            sort_stage: u32,
-        }
-
         let total: usize = streams
             .iter()
             .map(|s| s.generator.transactions().len())
@@ -356,7 +456,8 @@ impl MergedRows {
             let mut s_min = u64::MAX;
             let mut s_max = 0u64;
             let mut s_any = false;
-            for (ord, tx) in stream.generator.transactions().iter().enumerate() {
+            for ord in 0..stream.generator.transactions().len() {
+                let tx = &*stream.generator.pipeline_row(ord);
                 let Some(ev) = evaluate_row_sort(tx, order, resolved_stages, primary_lane) else {
                     unmatched_count += 1;
                     continue;
@@ -436,6 +537,7 @@ impl MergedRows {
         };
         let len = entries.len();
         Self {
+            reservation: None,
             fingerprint,
             order: stored_order,
             resolved_stages: stored_stages,
@@ -482,6 +584,26 @@ impl MergedRows {
         );
     }
 
+    pub(super) fn visibility_matches(
+        &self,
+        visibility: &StageVisibility,
+        primary_lane: &str,
+        budget: Option<&MemoryBudget>,
+    ) -> bool {
+        self.is_empty()
+            || visibility.is_empty()
+            || self.visible_index.as_ref().is_some_and(|index| {
+                index.visibility == *visibility
+                    && index.primary_lane == primary_lane
+                    && match &index.state {
+                        FilteredIndexState::Ready(_) => true,
+                        FilteredIndexState::Refused { available_bytes } => {
+                            RowIndex::available_bytes(budget) <= *available_bytes
+                        }
+                    }
+            })
+    }
+
     pub(crate) fn clear_visible_index(&mut self) {
         self.visible_index = None;
     }
@@ -496,29 +618,17 @@ impl MergedRows {
             self.visible_index = None;
             return;
         }
-        let available_bytes = budget.map_or(u64::MAX, |b| b.limit().saturating_sub(b.used()));
-        if let Some(cached) = &self.visible_index
-            && cached.visibility == *visibility
-            && cached.primary_lane == primary_lane
-        {
-            match &cached.state {
-                FilteredIndexState::Ready(_) => return,
-                FilteredIndexState::Refused {
-                    available_bytes: refused_at,
-                } if available_bytes <= *refused_at => return,
-                FilteredIndexState::Refused { .. } => {}
-            }
+        if self.visibility_matches(visibility, primary_lane, budget) {
+            return;
         }
-        // Release any prior filtered RowIndex reservation before reserving for the replacement.
         self.visible_index = None;
-        let available_after_release =
-            budget.map_or(u64::MAX, |b| b.limit().saturating_sub(b.used()));
+        let available_bytes = RowIndex::available_bytes(budget);
         let filter = StageAnchorFilter {
             visibility,
             primary_lane,
         };
         let index = if self.uses_direct_stream() {
-            let records = self.streams[0].generator.transactions();
+            let records = self.streams[0].generator.as_ref();
             RowIndex::build_filtered_sync(records, Some(filter), budget)
         } else {
             let table = MergedTable {
@@ -529,9 +639,7 @@ impl MergedRows {
         };
         let state = match index {
             Some(index) => FilteredIndexState::Ready(index),
-            None => FilteredIndexState::Refused {
-                available_bytes: available_after_release,
-            },
+            None => FilteredIndexState::Refused { available_bytes },
         };
         self.visible_index = Some(FilteredIndex {
             visibility: visibility.clone(),
@@ -635,7 +743,7 @@ impl<'a> RowSet<'a> {
         if let Some(meta) = inner.sort_meta.get(row) {
             Some(meta.sort_key)
         } else {
-            self.get(row).map(|(_, tx)| tx.begin)
+            self.header(row).map(|(_, tx)| tx.begin)
         }
     }
 
@@ -671,45 +779,42 @@ impl<'a> RowSet<'a> {
         }
     }
 
-    /// Returns `(source_index, &Transaction)` for the given merged row.
-    #[must_use]
-    pub fn get(&self, row: usize) -> Option<(usize, &Transaction)> {
+    fn locate(&self, row: usize) -> Option<(&RowStream, usize)> {
         let inner = self.storage.as_ref();
         if row >= inner.len {
             return None;
         }
-        if inner.uses_direct_stream() {
-            let st = &inner.streams[0];
-            Some((st.source_index, &st.generator.transactions()[row]))
+        let (stream, ordinal) = if inner.uses_direct_stream() {
+            (0, row)
         } else {
             let entry = inner.entries[row];
-            let st = &inner.streams[entry.stream as usize];
-            Some((
-                st.source_index,
-                &st.generator.transactions()[entry.ordinal as usize],
-            ))
-        }
+            (entry.stream as usize, entry.ordinal as usize)
+        };
+        Some((&inner.streams[stream], ordinal))
     }
 
-    /// Returns `(source_index, trace, &Transaction)` for the given merged row.
+    pub(super) fn header(&self, row: usize) -> Option<(usize, &Transaction)> {
+        let (source, ordinal) = self.locate(row)?;
+        Some((
+            source.source_index,
+            &source.generator.transactions()[ordinal],
+        ))
+    }
+
+    /// Materialize only the requested row when stages use compact storage.
     #[must_use]
-    pub fn get_with_trace(&self, row: usize) -> Option<(usize, TraceId, &Transaction)> {
-        let inner = self.storage.as_ref();
-        if row >= inner.len {
-            return None;
-        }
-        if inner.uses_direct_stream() {
-            let st = &inner.streams[0];
-            Some((st.source_index, st.trace, &st.generator.transactions()[row]))
-        } else {
-            let entry = inner.entries[row];
-            let st = &inner.streams[entry.stream as usize];
-            Some((
-                st.source_index,
-                st.trace,
-                &st.generator.transactions()[entry.ordinal as usize],
-            ))
-        }
+    pub fn get(&self, row: usize) -> Option<(usize, Cow<'_, Transaction>)> {
+        self.get_with_trace(row).map(|(source, _, tx)| (source, tx))
+    }
+
+    #[must_use]
+    pub fn get_with_trace(&self, row: usize) -> Option<(usize, TraceId, Cow<'_, Transaction>)> {
+        let (source, ordinal) = self.locate(row)?;
+        Some((
+            source.source_index,
+            source.trace,
+            source.generator.pipeline_row(ordinal),
+        ))
     }
 }
 
@@ -718,7 +823,7 @@ impl RowSet<'_> {
         &self,
         view: Viewport,
         limit: usize,
-    ) -> Vec<(usize, &Transaction)> {
+    ) -> Vec<(usize, Cow<'_, Transaction>)> {
         let inner = self.storage.as_ref();
         let mut out = Vec::new();
         if inner.len == 0 || limit == 0 {
@@ -730,15 +835,15 @@ impl RowSet<'_> {
             let records = st.generator.transactions();
             if let Some(index) = &st.generator.row_index {
                 index.visit_overlapping(records, view, limit, &mut |row| {
-                    out.push((st.source_index, &records[row]));
+                    out.push((st.source_index, st.generator.pipeline_row(row)));
                 });
             } else {
                 let start_u64 = view.start.max(0.0).floor() as u64;
                 let end_u64 = view.end.max(0.0).ceil() as u64;
                 st.generator
-                    .visit_window_ordinals(start_u64, end_u64, |_, tx| {
+                    .visit_window_ordinals(start_u64, end_u64, |ordinal, tx| {
                         if tx.begin as f64 <= view.end && tx.end as f64 >= view.start {
-                            out.push((st.source_index, tx));
+                            out.push((st.source_index, st.generator.pipeline_row(ordinal)));
                         }
                         out.len() < limit
                     })
@@ -754,8 +859,10 @@ impl RowSet<'_> {
             index.visit_overlapping(&table, view, limit, &mut |row| {
                 let entry = inner.entries[row];
                 let st = &inner.streams[entry.stream as usize];
-                let tx = &st.generator.transactions()[entry.ordinal as usize];
-                out.push((st.source_index, tx));
+                out.push((
+                    st.source_index,
+                    st.generator.pipeline_row(entry.ordinal as usize),
+                ));
             });
             return out;
         }
@@ -772,7 +879,7 @@ impl RowSet<'_> {
                         && tx.begin as f64 <= view.end
                         && tx.end as f64 >= view.start
                     {
-                        out.push((st.source_index, tx));
+                        out.push((st.source_index, st.generator.pipeline_row(ord)));
                     }
                     out.len() < limit
                 })
@@ -790,9 +897,9 @@ impl RowSet<'_> {
         if inner.uses_direct_stream() {
             let g = &inner.streams[0].generator;
             if let Some(index) = &g.row_index {
-                index.raster(g.transactions(), 0, map, &mut mask);
+                index.raster(g.as_ref(), 0, map, &mut mask);
             } else {
-                raster_source(g.transactions(), 0, map, &mut mask);
+                raster_source(g.as_ref(), 0, map, &mut mask);
             }
             return mask;
         }
@@ -829,7 +936,7 @@ impl RowSet<'_> {
             }
         });
         if inner.uses_direct_stream() {
-            let records = inner.streams[0].generator.transactions();
+            let records = inner.streams[0].generator.as_ref();
             if let Some(index) = cached {
                 index.raster_filtered(records, 0, Some(stage_filter), map, &mut mask);
             } else {
@@ -907,7 +1014,7 @@ impl RowSet<'_> {
             let records = g.transactions();
             if let Some(index) = &g.row_index {
                 let mut result = index.activity_mapped(
-                    records,
+                    g.as_ref(),
                     |i| i,
                     None,
                     stage_filter,
@@ -927,10 +1034,10 @@ impl RowSet<'_> {
             };
             let mut best = (u8::MAX, f64::INFINITY, f64::INFINITY, usize::MAX);
             if g.stages_exceed_owner() {
-                for (row, tx) in records.iter().enumerate() {
+                for row in 0..records.len() {
                     record_activity(
                         row,
-                        tx,
+                        &g.pipeline_row(row),
                         None,
                         stage_filter,
                         view,
@@ -944,10 +1051,10 @@ impl RowSet<'_> {
                 g.visit_window_ordinals(
                     view.start.max(0.0).floor() as u64,
                     view.end.max(0.0).ceil() as u64,
-                    |row, tx| {
+                    |row, _| {
                         record_activity(
                             row,
-                            tx,
+                            &g.pipeline_row(row),
                             None,
                             stage_filter,
                             view,
@@ -997,7 +1104,7 @@ impl RowSet<'_> {
         let end_u64 = view.end.max(0.0).ceil() as u64;
         for (s, stream) in inner.streams.iter().enumerate() {
             let rev = &inner.reverse[s];
-            let mut visit = |ordinal: usize, tx: &Transaction| {
+            let mut visit = |ordinal: usize, _: &Transaction| {
                 let row = rev[ordinal];
                 if row == HIDDEN_ROW {
                     return true;
@@ -1006,7 +1113,7 @@ impl RowSet<'_> {
                 let meta = sort_meta.map(|m| m[row]);
                 record_activity(
                     row,
-                    tx,
+                    &stream.generator.pipeline_row(ordinal),
                     meta,
                     stage_filter,
                     view,
@@ -1077,7 +1184,7 @@ impl RowSet<'_> {
                 && let Some(index) = &g.row_index
             {
                 let part = index.activity_mapped(
-                    records,
+                    g.as_ref(),
                     |ord| rev[ord] as usize,
                     sort_meta,
                     stage_filter,
@@ -1100,7 +1207,7 @@ impl RowSet<'_> {
                 {
                     let score = activity_target_score(
                         row,
-                        tx,
+                        &tx,
                         sort_meta.map(|m| m[row]),
                         stage_filter,
                         anchor,
@@ -1113,7 +1220,7 @@ impl RowSet<'_> {
             } else {
                 let mut best =
                     best_target.unwrap_or((u8::MAX, f64::INFINITY, f64::INFINITY, usize::MAX));
-                let mut visit = |ordinal: usize, tx: &Transaction| {
+                let mut visit = |ordinal: usize, _: &Transaction| {
                     let row = rev[ordinal];
                     if row == HIDDEN_ROW {
                         return true;
@@ -1122,7 +1229,7 @@ impl RowSet<'_> {
                     let meta = sort_meta.map(|m| m[row]);
                     record_activity(
                         row,
-                        tx,
+                        &g.pipeline_row(ordinal),
                         meta,
                         stage_filter,
                         view,
@@ -1301,7 +1408,7 @@ mod tests {
         assert!(unindexed.index.is_none());
 
         let merged_records: Vec<Transaction> = (0..indexed.len)
-            .map(|r| RowSet::borrowed(&indexed).get(r).unwrap().1.clone())
+            .map(|r| RowSet::borrowed(&indexed).get(r).unwrap().1.into_owned())
             .collect();
         for pair in merged_records.windows(2) {
             assert!(pair[0].begin <= pair[1].begin);
@@ -1388,7 +1495,7 @@ mod tests {
                         last_begin = Some(tx.begin);
                         record_activity(
                             row,
-                            tx,
+                            &tx,
                             None,
                             None,
                             view,
@@ -1872,7 +1979,7 @@ mod tests {
             assert!(unindexed.index.is_none());
 
             let ordered_records: Vec<Transaction> = (0..indexed.len)
-                .map(|r| RowSet::borrowed(&indexed).get(r).unwrap().1.clone())
+                .map(|r| RowSet::borrowed(&indexed).get(r).unwrap().1.into_owned())
                 .collect();
 
             for follow_sort_key in [true, false] {
@@ -1947,7 +2054,7 @@ mod tests {
                                 let meta = follow_sort_key.then(|| rows.sort_meta(row)).flatten();
                                 record_activity(
                                     row,
-                                    tx,
+                                    &tx,
                                     meta,
                                     None,
                                     view,
@@ -2185,7 +2292,7 @@ mod tests {
             let ordered_records: Vec<(usize, Transaction)> = (0..indexed.len)
                 .map(|r| {
                     let (src, tx) = indexed_set.get(r).unwrap();
-                    (src, tx.clone())
+                    (src, tx.into_owned())
                 })
                 .collect();
 
@@ -2332,7 +2439,7 @@ mod tests {
                 let set = RowSet::borrowed(&indexed);
                 (0..set.len())
                     .map(|r| {
-                        let mut tx = set.get(r).unwrap().1.clone();
+                        let mut tx = set.get(r).unwrap().1.into_owned();
                         tx.stages.retain(|s| s.name != "fetch");
                         tx
                     })

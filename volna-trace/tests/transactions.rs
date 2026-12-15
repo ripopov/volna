@@ -285,3 +285,40 @@ fn complete_tracks_include_empty_generators_parents_and_parallel_relations() {
         .unwrap();
     assert_eq!(hits, [TransactionRef(parent.id())]);
 }
+
+#[test]
+fn repeated_interned_activity_names_fit_in_a_small_record_budget() {
+    use volna_trace::remote::memory::MemoryBudget;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut writer = vtr::Writer::create(file.path()).unwrap();
+    let work = writer
+        .transactions::<()>(SourceOptions::new("work", None), "WORK")
+        .unwrap();
+    let text = "a".repeat(16 * 1024);
+    let name = writer.intern(&text).unwrap();
+    let tx = writer.begin_at(work, 0, &(), None).unwrap();
+    for tick in 0..128 {
+        writer
+            .embedded_event(tx.owner(), tick, name, vec![])
+            .unwrap();
+        writer
+            .embedded_stage(tx.owner(), tick, name, name, Some(tick + 1), vec![])
+            .unwrap();
+    }
+    writer.end_at(tx, 128, Status::Ok).unwrap();
+    writer.close().unwrap();
+
+    let session = OpenSpec::Path(file.path().into()).open().unwrap();
+    let budget = MemoryBudget::new(256 * 1024);
+    let loaded = session
+        .load_track_with_budget(TrackRef(work.id()), Some(&budget))
+        .unwrap();
+    let row = &loaded.generators[0].transactions()[0];
+    assert_eq!(row.events.len(), 128);
+    assert_eq!(row.stages.len(), 128);
+    assert_eq!(row.events[127].name, text);
+    assert_eq!(row.stages[127].name, text);
+    assert_eq!(row.stages[127].lane, text);
+    drop(loaded);
+    assert_eq!(budget.used(), 0);
+}

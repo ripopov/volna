@@ -1,20 +1,53 @@
 //! Viewer work: raw trace loads and client-side analysis, tagged by document generation.
 
+use crate::data::loaded_tracks::{LoadedGenerator, LoadedTrack};
 use crate::trace::{TraceId, Traced};
 use std::sync::Arc;
 use volna_trace::data::SignalRef;
+use volna_trace::data::transactions::{TrackRef, TransactionRef};
 use volna_trace::remote::memory::MemoryBudget;
 use volna_trace::session::{
-    LoadRequest as TraceRequest, LoadResult as TraceResult, OpenSpec, Session, SignalLoads,
-    TablePreview,
+    LoadRequest as TraceRequest, LoadResult as TraceResult, OpenSpec, ProjectionRequest, Session,
+    SignalLoads, TablePreview,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransactionProjection {
+    Pipeline,
+    Record(TransactionRef),
+}
+
+pub struct ProjectionResult {
+    pub track: Traced<TrackRef>,
+    pub projection: TransactionProjection,
+    pub request_id: u64,
+    pub result: anyhow::Result<LoadedTrack>,
+}
+
 pub enum LoadRequest {
+    PipelineSources {
+        trace: TraceId,
+        sources: Vec<ProjectionRequest>,
+        loader: volna_trace::session::TransactionLoader,
+        scale: u64,
+    },
+    Record {
+        id: TransactionRef,
+        trace: TraceId,
+        source: ProjectionRequest,
+        loader: volna_trace::session::TransactionLoader,
+        scale: u64,
+    },
+    Pipeline {
+        panel: crate::panels::PanelId,
+        work: Arc<crate::pipeline::PrepareRows>,
+        reuse: Option<Box<crate::pipeline::PreparedRows>>,
+    },
     Table {
         track: Traced<volna_trace::data::transactions::TrackRef>,
         generation: u64,
         request_id: u64,
-        loader: volna_trace::session::TableLoader,
+        loader: volna_trace::session::TransactionLoader,
     },
     Upgrade {
         track: Traced<volna_trace::data::transactions::TrackRef>,
@@ -111,7 +144,10 @@ impl LoadRequest {
     pub fn remote_id(&self) -> Option<u64> {
         match self {
             Self::Trace(request) => request.remote_id(),
-            Self::Table { .. }
+            Self::PipelineSources { .. }
+            | Self::Record { .. }
+            | Self::Pipeline { .. }
+            | Self::Table { .. }
             | Self::Upgrade { .. }
             | Self::Derived { .. }
             | Self::Occupancy { .. }
@@ -131,6 +167,30 @@ impl LoadRequest {
     #[must_use]
     pub fn fail(self, error: anyhow::Error) -> LoadResult {
         match self {
+            Self::PipelineSources { trace, sources, .. } => LoadResult::TransactionProjection(
+                sources
+                    .into_iter()
+                    .map(|source| ProjectionResult {
+                        projection: TransactionProjection::Pipeline,
+                        track: Traced::new(trace, source.track),
+                        request_id: source.request_id,
+                        result: Err(anyhow::anyhow!("{error:#}")),
+                    })
+                    .collect(),
+            ),
+            Self::Record {
+                id, trace, source, ..
+            } => LoadResult::TransactionProjection(vec![ProjectionResult {
+                projection: TransactionProjection::Record(id),
+                track: Traced::new(trace, source.track),
+                request_id: source.request_id,
+                result: Err(error),
+            }]),
+            Self::Pipeline { panel, work, .. } => LoadResult::Pipeline {
+                panel,
+                result: Err(error),
+                work,
+            },
             Self::Table {
                 track,
                 generation,
@@ -280,6 +340,57 @@ impl LoadRequest {
 
     pub fn perform(self) -> LoadResult {
         match self {
+            Self::PipelineSources {
+                trace,
+                sources,
+                loader,
+                scale,
+            } => {
+                let results = loader.pipelines(&sources, scale);
+                LoadResult::TransactionProjection(
+                    sources
+                        .into_iter()
+                        .zip(results)
+                        .map(|(source, data)| ProjectionResult {
+                            track: Traced::new(trace, source.track),
+                            projection: TransactionProjection::Pipeline,
+                            request_id: source.request_id,
+                            result: data.and_then(|data| {
+                                source.check_active()?;
+                                let loaded =
+                                    LoadedGenerator::project(data, loader.memory_budget())?;
+                                source.check_active()?;
+                                Ok(loaded)
+                            }),
+                        })
+                        .collect(),
+                )
+            }
+            Self::Record {
+                id,
+                trace,
+                source,
+                loader,
+                scale,
+            } => LoadResult::TransactionProjection(vec![ProjectionResult {
+                projection: TransactionProjection::Record(id),
+                track: Traced::new(trace, source.track),
+                request_id: source.request_id,
+                result: source
+                    .check_active()
+                    .and_then(|()| loader.record(id))
+                    .and_then(|raw| {
+                        source.check_active()?;
+                        let mut loaded = LoadedTrack::prepare(raw, loader.memory_budget())?;
+                        crate::trace::Placement::scaled(scale).place_track(&mut loaded)?;
+                        Ok(loaded)
+                    }),
+            }]),
+            Self::Pipeline { panel, work, reuse } => LoadResult::Pipeline {
+                panel,
+                result: work.build(reuse),
+                work,
+            },
             Self::Table {
                 track,
                 generation,
@@ -490,6 +601,12 @@ impl LoadRequest {
 }
 
 pub enum LoadResult {
+    TransactionProjection(Vec<ProjectionResult>),
+    Pipeline {
+        panel: crate::panels::PanelId,
+        work: Arc<crate::pipeline::PrepareRows>,
+        result: anyhow::Result<Box<crate::pipeline::PreparedRows>>,
+    },
     Table {
         track: Traced<volna_trace::data::transactions::TrackRef>,
         generation: u64,

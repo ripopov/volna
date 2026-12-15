@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use crate::data::{Hierarchy, SignalHistory, SignalRef, TraceInfo};
 
-pub use crate::data::vtr_source::{LocalSession, TableLoader, TablePreview};
+pub use crate::data::vtr_source::{
+    LocalSession, ProjectionRequest, TablePreview, TransactionLoader,
+};
 
 pub type SignalLoads = Vec<(SignalRef, anyhow::Result<Arc<dyn SignalHistory>>)>;
 
@@ -76,8 +78,11 @@ pub trait Session: Send + Sync {
     ) -> anyhow::Result<()> {
         anyhow::bail!("this session cannot build an activity index")
     }
-    /// Optional local projection for tables that only need owner rows.
-    fn table_loader(&self, _track: crate::data::transactions::TrackRef) -> Option<TableLoader> {
+    /// Local transaction projections for pipelines, tables and record inspection.
+    fn transaction_loader(
+        &self,
+        _track: crate::data::transactions::TrackRef,
+    ) -> Option<TransactionLoader> {
         None
     }
     fn load_track(
@@ -85,6 +90,17 @@ pub trait Session: Send + Sync {
         _track: crate::data::transactions::TrackRef,
     ) -> anyhow::Result<crate::data::loaded_tracks::LoadedTrack> {
         anyhow::bail!("transaction track loading is unsupported")
+    }
+    fn load_track_with_budget(
+        &self,
+        track: crate::data::transactions::TrackRef,
+        budget: Option<&crate::remote::memory::MemoryBudget>,
+    ) -> anyhow::Result<crate::data::loaded_tracks::LoadedTrack> {
+        let mut loaded = self.load_track(track)?;
+        if let Some(budget) = budget {
+            loaded.reserve(budget)?;
+        }
+        Ok(loaded)
     }
     fn load_signal(&self, signal: SignalRef) -> anyhow::Result<Arc<dyn SignalHistory>>;
 
@@ -183,8 +199,11 @@ impl Session for AccountedSession {
         self.inner
             .build_activity(options, budget, cache_dir, load_policy)
     }
-    fn table_loader(&self, track: crate::data::transactions::TrackRef) -> Option<TableLoader> {
-        let mut loader = self.inner.table_loader(track)?;
+    fn transaction_loader(
+        &self,
+        track: crate::data::transactions::TrackRef,
+    ) -> Option<TransactionLoader> {
+        let mut loader = self.inner.transaction_loader(track)?;
         loader.budget = Some(self.budget.clone());
         Some(loader)
     }
@@ -192,9 +211,7 @@ impl Session for AccountedSession {
         &self,
         track: crate::data::transactions::TrackRef,
     ) -> anyhow::Result<crate::data::loaded_tracks::LoadedTrack> {
-        let mut loaded = self.inner.load_track(track)?;
-        loaded.reserve(&self.budget)?;
-        Ok(loaded)
+        self.inner.load_track_with_budget(track, Some(&self.budget))
     }
     fn load_signal(&self, signal: SignalRef) -> anyhow::Result<Arc<dyn SignalHistory>> {
         let history = self.inner.load_signal(signal)?;

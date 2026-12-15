@@ -1,6 +1,9 @@
 //! The open traces and everything every view over them must agree on: the trace set, shared
 //! navigation, markers, translators and load bookkeeping.
 
+mod projections;
+use projections::ProjectionLoad;
+
 use crate::analysis::{AnalysisCache, AnalysisLoad};
 use crate::history::Journaled;
 use std::collections::{HashMap, HashSet};
@@ -10,7 +13,7 @@ use crate::data::loaded_tracks::{LoadedGenerator, LoadedTrack};
 use crate::data::{NumericKind, Translators};
 use crate::marker::{self, Marker, MarkerId, Reference};
 use crate::nav::Tween;
-use crate::session::{LoadRequest, LoadResult};
+use crate::session::{LoadRequest, LoadResult, TransactionProjection};
 use crate::trace::{Rescale, Retime, SlotState, TraceId, TraceSet, TraceSlot, Traced};
 use crate::wave::analog::AnalogSummary;
 use crate::wave::timeline::TimeBase;
@@ -163,7 +166,9 @@ pub struct Document {
     pending: HashSet<Traced<SignalRef>>,
     requests: Vec<LoadRequest>,
     tracks: HashMap<Traced<TrackRef>, TrackLoad>,
+    projections: HashMap<(Traced<TrackRef>, TransactionProjection), ProjectionLoad>,
     next_track_request: u64,
+    decoding: HashSet<u64>,
     selection: Option<TxSelection>,
     record_cursor: Option<RecordCursor>,
     selection_range: Option<RecordRange>,
@@ -255,7 +260,9 @@ impl Document {
             pending: HashSet::new(),
             requests: Vec::new(),
             tracks: HashMap::new(),
+            projections: HashMap::new(),
             next_track_request: 1,
+            decoding: HashSet::new(),
             selection: None,
             record_cursor: None,
             selection_range: None,
@@ -410,6 +417,7 @@ impl Document {
         self.epoch = self.next_generation();
         let generation = self.next_generation();
         self.tracks.clear();
+        self.projections.clear();
         self.traces = TraceSet::default();
         self.traces
             .insert(TraceSlot::new(TraceId::A, spec.source(), None, generation));
@@ -519,6 +527,7 @@ impl Document {
     fn reset_state(&mut self) {
         self.sampling = Default::default();
         self.tracks.clear();
+        self.projections.clear();
         self.select(None);
         self.pending.clear();
         self.requests
@@ -662,6 +671,15 @@ impl Document {
         for track in tracks {
             self.start_track_load(track);
         }
+        let projected: Vec<_> = self
+            .projections
+            .keys()
+            .filter(|(track, _)| track.trace == trace)
+            .copied()
+            .collect();
+        for key in projected {
+            self.reload_projection(key);
+        }
     }
 
     pub(crate) fn remove_trace(&mut self, trace: TraceId) -> Option<TraceSlot> {
@@ -679,9 +697,12 @@ impl Document {
             self.record_cursor = None;
         }
         self.tracks.retain(|t, _| t.trace != trace);
+        self.projections.retain(|(t, _), _| t.trace != trace);
         self.pending.retain(|s| s.trace != trace);
         self.requests.retain(|r| match r {
             LoadRequest::Open { trace: t, .. }
+            | LoadRequest::Record { trace: t, .. }
+            | LoadRequest::PipelineSources { trace: t, .. }
             | LoadRequest::Sizes { trace: t, .. }
             | LoadRequest::Occupancy { trace: t, .. }
             | LoadRequest::ActivityCounter { trace: t, .. }
@@ -699,6 +720,7 @@ impl Document {
             | LoadRequest::GroupSummary { .. }
             | LoadRequest::Integral { .. }
             | LoadRequest::StackTotal { .. }
+            | LoadRequest::Pipeline { .. }
             | LoadRequest::Derived { .. } => true,
         });
         self.transaction_indexes.retain(|(t, _)| t.trace != trace);
@@ -836,7 +858,7 @@ impl Document {
         &self,
         track: Traced<TrackRef>,
     ) -> Option<&AnalysisLoad<crate::data::transaction_index::TransactionIndex>> {
-        let source = self.resident_generator(track)?;
+        let source = self.index_generator(track)?;
         self.transaction_indexes
             .get(&(track, Arc::as_ptr(&source) as usize))
     }
@@ -1103,7 +1125,7 @@ impl Document {
         let request_id = self.next_track_request_id()?;
         if table
             && identity
-            && let Some(loader) = session.table_loader(track.item)
+            && let Some(loader) = session.transaction_loader(track.item)
         {
             self.requests.push(LoadRequest::Table {
                 track,
@@ -1146,6 +1168,19 @@ impl Document {
             .keys()
             .filter(move |track| track.trace == trace)
             .filter_map(|&track| self.table_rows(track)?.ok())
+            .chain(
+                self.projections
+                    .keys()
+                    .filter_map(move |&(track, projection)| {
+                        if track.trace != trace
+                            || projection != TransactionProjection::Pipeline
+                            || self.table_rows(track).is_some_and(|rows| rows.is_ok())
+                        {
+                            return None;
+                        }
+                        Some(self.projected_generator(track)?.rows())
+                    }),
+            )
     }
 
     #[must_use]
@@ -1338,12 +1373,50 @@ impl Document {
     }
 
     pub fn take_requests(&mut self) -> Vec<LoadRequest> {
-        std::mem::take(&mut self.requests)
+        // Limit concurrent raw pages and keep excess requests cancellable
+        // instead of occupying host workers with blocked jobs.
+        const MAX_DECODES: usize = 2;
+        self.requests
+            .extract_if(.., |request| {
+                let id = match request {
+                    LoadRequest::PipelineSources { sources, .. } => sources[0].request_id,
+                    LoadRequest::Record { source, .. } => source.request_id,
+                    LoadRequest::Table { request_id, .. }
+                    | LoadRequest::Upgrade { request_id, .. } => *request_id,
+                    LoadRequest::Trace(TraceRequest::Track {
+                        session,
+                        tag,
+                        track,
+                        request_id,
+                        ..
+                    }) if session.remote_id().is_none()
+                        && !self.clocks.is_clock_track(Traced::new(*tag, *track)) =>
+                    {
+                        *request_id
+                    }
+                    _ => return true,
+                };
+                self.decoding.len() < MAX_DECODES && self.decoding.insert(id)
+            })
+            .collect()
     }
 
     pub fn deliver(&mut self, result: LoadResult) -> Option<Delivered> {
+        if let LoadResult::Track { request_id, .. } | LoadResult::Table { request_id, .. } = &result
+        {
+            self.decoding.remove(request_id);
+        }
         match result {
-            LoadResult::Derived { .. }
+            LoadResult::TransactionProjection(entries) => {
+                self.decoding.remove(&entries.first()?.request_id);
+                let mut changed = false;
+                for entry in entries {
+                    changed |= self.deliver_projection(entry);
+                }
+                changed.then_some(Delivered::Track { replaced: None })
+            }
+            LoadResult::Pipeline { .. }
+            | LoadResult::Derived { .. }
             | LoadResult::Projection { .. }
             | LoadResult::ActivityBuilt { .. }
             | LoadResult::ActivityCounter { .. }

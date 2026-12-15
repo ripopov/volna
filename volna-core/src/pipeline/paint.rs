@@ -112,7 +112,7 @@ fn row_grids(
 
     let mut band = None;
     let mut visit = |row, y| {
-        if let Some((source, _)) = set.get(row) {
+        if let Some((source, _)) = set.header(row) {
             match band {
                 Some((previous, _)) if previous == source => return,
                 Some((previous, start)) => paint_band(start, y, previous),
@@ -294,11 +294,11 @@ pub fn paint(
                         continue;
                     }
                     let mut last_right: Option<f32> = None;
-                    let bands = super::stage_layout::stage_bands(tx, primary);
+                    let bands = super::stage_layout::stage_bands(&tx, primary);
                     for (stage_idx, (stage, stage_band)) in tx.stages.iter().zip(bands).enumerate()
                     {
                         let sb = stage.begin;
-                        let se = PipelineModel::stage_end(tx, stage);
+                        let se = PipelineModel::stage_end(&tx, stage);
                         let visible = if sb == se {
                             (sb as f64) >= viewport.start && (sb as f64) <= viewport.end
                         } else {
@@ -524,25 +524,22 @@ pub fn paint(
                 p.scene.clipped(cells, |scene| {
                     scene.quad(rect, Color::TRANSPARENT, 0.0, 1.0, focus);
                     let Some(selection) = selection else { return };
-                    let Some(generator) = doc.resident_generator(selection.track) else {
+                    let Some(generator) = doc.record_generator(selection.track, selection.id)
+                    else {
                         return;
                     };
                     let center = |r: usize| layout.row_y(r) + row_px * 0.5;
                     let anchor = |r: usize, time: u64| point(x_of(time), center(r));
-                    let here = anchor(row, set.get(row).map_or(0, |(_, tx)| tx.begin));
+                    let here = anchor(row, set.header(row).map_or(0, |(_, tx)| tx.begin));
                     let mut incoming = Vec::new();
                     let mut outgoing = Vec::new();
-                    for edge in generator.relations_of(selection.id) {
-                        let forward = match edge.from_generator {
-                            Some(from_gen) => {
-                                from_gen == selection.track.item
-                                    && edge.relation.from == selection.id
-                            }
-                            None => {
-                                generator.transaction_ordinal(edge.relation.from)
-                                    == generator.transaction_ordinal(selection.id)
-                            }
-                        };
+                    let Some(owner) = generator.transaction(selection.id) else {
+                        return;
+                    };
+                    for edge in generator.relations_of(owner.id) {
+                        let forward = generator
+                            .transaction(edge.relation.from)
+                            .is_some_and(|source| source.id == owner.id);
                         let (other, other_generator) = if forward {
                             (edge.relation.to, edge.to_generator)
                         } else {
@@ -553,7 +550,7 @@ pub fn paint(
                         }) else {
                             continue;
                         };
-                        let Some((_, tx)) = set.get(other_row) else {
+                        let Some((_, tx)) = set.header(other_row) else {
                             continue;
                         };
                         let far = anchor(other_row, tx.begin);
@@ -601,7 +598,7 @@ pub fn paint(
                 let mut fills: Vec<(Rect, Color)> = Vec::new();
                 let mut quads: Vec<(Rect, Color, f32, f32, Color)> = Vec::new();
                 for r in layout.row_range.clone() {
-                    let Some((source_index, tx)) = set.get(r) else {
+                    let Some((source_index, tx)) = set.header(r) else {
                         continue;
                     };
                     let y = layout.row_y(r);

@@ -47,8 +47,15 @@ pub struct GeneratorRows {
     children: HashMap<TransactionRef, Vec<TransactionRef>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Extent {
+    Complete,
+    SingleRecord,
+}
+
 #[derive(Debug)]
 pub struct LoadedGenerator {
+    extent: Extent,
     rows: Arc<GeneratorRows>,
     parents: HashMap<TransactionRef, TransactionLocation>,
     // Resource tracks can display their occupants without loading the owners' full tracks.
@@ -70,18 +77,155 @@ fn synchronous<T>(work: impl std::future::Future<Output = T>) -> T {
     }
 }
 
+/// Keep one reservation from decoding through publication so a competing
+/// load cannot claim the same space during the handoff.
+pub(super) struct LoadBudget {
+    reservation: Option<Reservation>,
+    shared: u64,
+}
+
+impl LoadBudget {
+    pub(super) fn new(
+        budget: Option<&MemoryBudget>,
+        preview: Option<&GeneratorRows>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            reservation: budget.map(|b| b.reserve(0)).transpose()?,
+            shared: preview
+                .and_then(|rows| rows.shared_reservation.as_ref())
+                .map_or(0, |r| r.bytes()),
+        })
+    }
+
+    pub(super) fn is_metered(&self) -> bool {
+        self.reservation.is_some()
+    }
+
+    pub(super) fn charge(&mut self, bytes: u64) -> anyhow::Result<()> {
+        if let Some(r) = &mut self.reservation {
+            check_object(
+                "a generator",
+                self.shared.saturating_add(r.bytes()).saturating_add(bytes),
+                r.budget().object_limit(),
+                "retry",
+            )?;
+            r.grow(bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn decoding(&mut self) -> DecodeBudget<'_> {
+        DecodeBudget {
+            load: self,
+            reserved: 0,
+        }
+    }
+
+    pub(super) fn decode_row(
+        &mut self,
+        decode: impl FnOnce(&mut DecodeBudget<'_>) -> anyhow::Result<Transaction>,
+    ) -> anyhow::Result<Transaction> {
+        let mut budget = self.decoding();
+        budget.reserve(size_of::<Transaction>())?;
+        let row = decode(&mut budget)?;
+        budget.finish_row(&row)?;
+        Ok(row)
+    }
+
+    pub(super) fn finish(self, total: u64) -> anyhow::Result<Option<Reservation>> {
+        let Some(mut r) = self.reservation else {
+            return Ok(None);
+        };
+        check_object("a generator", total, r.budget().object_limit(), "retry")?;
+        let additional = total
+            .checked_sub(self.shared)
+            .ok_or_else(|| anyhow::anyhow!("invalid shared attribute charge"))?;
+        if additional > r.bytes() {
+            r.grow(additional - r.bytes())?;
+        } else {
+            r.shrink(r.bytes() - additional)?;
+        }
+        Ok(Some(r))
+    }
+}
+
+/// Credit allocations made during decoding against the finished record.
+pub(super) struct DecodeBudget<'a> {
+    load: &'a mut LoadBudget,
+    reserved: u64,
+}
+
+impl DecodeBudget<'_> {
+    pub(super) fn reserve(&mut self, bytes: usize) -> anyhow::Result<()> {
+        if bytes != 0 && self.load.is_metered() {
+            self.load.charge(bytes as u64)?;
+            self.reserved += bytes as u64;
+        }
+        Ok(())
+    }
+
+    pub(super) fn settle(self, bytes: u64) -> anyhow::Result<()> {
+        if bytes > self.reserved {
+            self.load.charge(bytes - self.reserved)?;
+        } else if bytes < self.reserved
+            && let Some(r) = &mut self.load.reservation
+        {
+            r.shrink(self.reserved - bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_child(
+        self,
+        name: &str,
+        attributes: &super::transactions::Attributes,
+    ) -> anyhow::Result<()> {
+        let storage = size_of::<super::transactions::TransactionStage>()
+            + size_of::<(TransactionRef, usize, TrackRef)>()
+            + name.len();
+        self.settle(storage as u64 + attributes_bytes(attributes, &mut AttributeMemory::default()))
+    }
+
+    pub(super) fn finish_relation(self, relation: &Relation) -> anyhow::Result<()> {
+        let storage = size_of::<LoadedRelation>()
+            + relation.kind.len()
+            + 2 * size_of::<(TransactionRef, u32)>();
+        self.settle(
+            storage as u64
+                + attributes_bytes(&relation.attributes, &mut AttributeMemory::default()),
+        )
+    }
+
+    fn finish_row(self, row: &Transaction) -> anyhow::Result<()> {
+        if !self.load.is_metered() {
+            return Ok(());
+        }
+        let bytes = GeneratorRows::row_bytes(
+            std::slice::from_ref(row),
+            &mut AttributeMemory::default(),
+            self.load.shared == 0,
+        );
+        let ids = 1 + row.stages.len() + row.events.len();
+        let storage =
+            size_of::<Transaction>() + ids * size_of::<(TransactionRef, usize, TrackRef)>();
+        self.settle(bytes.saturating_add(storage as u64))
+    }
+}
+
 impl GeneratorRows {
     #[must_use]
     pub fn memory_budget(&self) -> Option<MemoryBudget> {
         self.reservation.as_ref().map(Reservation::budget)
     }
 
-    pub(super) fn reserve_table(&mut self, budget: &MemoryBudget) -> anyhow::Result<()> {
+    pub(super) fn reserve_table(&mut self, budget: LoadBudget) -> anyhow::Result<()> {
         let mut memory = AttributeMemory::default();
         let total = self
             .bytes(&mut memory)
             .saturating_add(memory.shared_bytes());
-        let mut reservation = budget.reserve_object("a transaction table", total)?;
+        let Some(mut reservation) = budget.finish(total)? else {
+            return Ok(());
+        };
         // A preview has no activity. Only the owner attributes survive its replacement.
         self.shared_reservation = Some(Arc::new(reservation.split(total - self.index_bytes())?));
         self.reservation = Some(reservation);
@@ -114,9 +258,11 @@ impl GeneratorRows {
             .div_ceil(rayon::current_num_threads())
             .max(4096);
         if self.transactions.len() <= chunk {
-            return self
-                .index_bytes()
-                .saturating_add(Self::row_bytes(&self.transactions, memory));
+            return self.index_bytes().saturating_add(Self::row_bytes(
+                &self.transactions,
+                memory,
+                true,
+            ));
         }
         // Count independent row storage in parallel. Shared graphs may span chunks
         // and relations, so visit their roots only once for the whole generator.
@@ -125,7 +271,7 @@ impl GeneratorRows {
             .par_chunks(chunk)
             .map(|rows| {
                 let mut local = AttributeMemory::default();
-                let bytes = Self::row_bytes(rows, &mut local);
+                let bytes = Self::row_bytes(rows, &mut local, true);
                 (bytes, local.roots)
             })
             .collect();
@@ -139,10 +285,26 @@ impl GeneratorRows {
             })
     }
 
-    fn row_bytes<'a>(rows: &'a [Transaction], memory: &mut AttributeMemory<'a>) -> u64 {
+    fn row_bytes<'a>(
+        rows: &'a [Transaction],
+        memory: &mut AttributeMemory<'a>,
+        owners: bool,
+    ) -> u64 {
         rows.iter().fold(0u64, |bytes, tx| {
+            let mut names = HashSet::new();
+            let mut name_bytes = |name: &smol_str::SmolStr| {
+                if name.is_heap_allocated() && names.insert(name.as_ptr()) {
+                    (name.len() + 2 * size_of::<usize>()) as u64
+                } else {
+                    0
+                }
+            };
             bytes
-                .saturating_add(transaction_attributes_bytes(&tx.attributes, memory))
+                .saturating_add(if owners {
+                    transaction_attributes_bytes(&tx.attributes, memory)
+                } else {
+                    0
+                })
                 .saturating_add(
                     (tx.events.capacity() as u64).saturating_mul(std::mem::size_of::<
                         super::transactions::TransactionEvent,
@@ -360,28 +522,34 @@ impl LoadedGenerator {
             .shared_reservation = Some(reservation);
     }
 
+    pub(super) fn index_storage(&self) -> u64 {
+        self.storage_bytes(self.rows.index_bytes())
+    }
+
+    fn storage_bytes(&self, rows: u64) -> u64 {
+        rows.saturating_add(
+            (self.max_end.capacity() as u64).saturating_mul(std::mem::size_of::<u64>() as u64),
+        )
+        .saturating_add((self.parents.capacity() as u64).saturating_mul(
+            (std::mem::size_of::<TransactionRef>() + std::mem::size_of::<TransactionLocation>())
+                as u64,
+        ))
+        .saturating_add(
+            (self.relations.capacity() as u64)
+                .saturating_mul(std::mem::size_of::<LoadedRelation>() as u64),
+        )
+        .saturating_add(index_bytes(
+            self.by_endpoint.capacity(),
+            std::mem::size_of::<TransactionRef>(),
+            self.by_endpoint.values().map(Vec::capacity).sum(),
+            std::mem::size_of::<u32>(),
+        ))
+    }
+
+    #[must_use]
     pub fn resident_bytes(&self) -> u64 {
         let mut memory = AttributeMemory::default();
-        let transactions = self
-            .rows
-            .bytes(&mut memory)
-            .saturating_add(
-                (self.max_end.capacity() as u64).saturating_mul(std::mem::size_of::<u64>() as u64),
-            )
-            .saturating_add((self.parents.capacity() as u64).saturating_mul(
-                (std::mem::size_of::<TransactionRef>() + std::mem::size_of::<TransactionLocation>())
-                    as u64,
-            ))
-            .saturating_add(
-                (self.relations.capacity() as u64)
-                    .saturating_mul(std::mem::size_of::<LoadedRelation>() as u64),
-            )
-            .saturating_add(index_bytes(
-                self.by_endpoint.capacity(),
-                std::mem::size_of::<TransactionRef>(),
-                self.by_endpoint.values().map(Vec::capacity).sum(),
-                std::mem::size_of::<u32>(),
-            ));
+        let transactions = self.storage_bytes(self.rows.bytes(&mut memory));
         let transactions = transactions.saturating_add(self.parent_labels_bytes());
         self.relations
             .iter()
@@ -401,7 +569,21 @@ impl LoadedGenerator {
         parent_labels: HashMap<TransactionRef, String>,
     ) -> anyhow::Result<Self> {
         let rows = GeneratorRows::new(generator, transactions)?;
-        Self::from_rows(rows, parents, relations, parent_labels)
+        Self::from_rows(rows, parents, relations, parent_labels, Extent::Complete)
+    }
+
+    pub fn with_placed_records(
+        &self,
+        transactions: Vec<Transaction>,
+        relations: Vec<LoadedRelation>,
+    ) -> anyhow::Result<Self> {
+        Self::from_rows(
+            GeneratorRows::new(self.generator(), transactions)?,
+            self.parents.clone(),
+            relations,
+            self.parent_labels.clone(),
+            self.extent,
+        )
     }
 
     pub(super) fn from_rows(
@@ -409,12 +591,14 @@ impl LoadedGenerator {
         parents: HashMap<TransactionRef, TransactionLocation>,
         relations: Vec<LoadedRelation>,
         parent_labels: HashMap<TransactionRef, String>,
+        extent: Extent,
     ) -> anyhow::Result<Self> {
         synchronous(Self::finish(
             rows,
             parents,
             relations,
             parent_labels,
+            extent,
             || std::future::ready(()),
         ))
     }
@@ -428,7 +612,15 @@ impl LoadedGenerator {
         mut checkpoint: impl FnMut() -> F,
     ) -> anyhow::Result<Self> {
         let rows = GeneratorRows::from_sorted(generator, transactions, &mut checkpoint).await?;
-        Self::finish(rows, parents, relations, parent_labels, checkpoint).await
+        Self::finish(
+            rows,
+            parents,
+            relations,
+            parent_labels,
+            Extent::Complete,
+            checkpoint,
+        )
+        .await
     }
 
     async fn finish<F: std::future::Future<Output = ()>>(
@@ -436,6 +628,7 @@ impl LoadedGenerator {
         parents: HashMap<TransactionRef, TransactionLocation>,
         relations: Vec<LoadedRelation>,
         parent_labels: HashMap<TransactionRef, String>,
+        extent: Extent,
         mut checkpoint: impl FnMut() -> F,
     ) -> anyhow::Result<Self> {
         let generator = rows.generator;
@@ -465,7 +658,7 @@ impl LoadedGenerator {
         for parent in parents.values() {
             checkpoint().await;
             unresolved_labels.remove(&parent.transaction);
-            if parent.generator == Some(generator) {
+            if extent == Extent::Complete && parent.generator == Some(generator) {
                 anyhow::ensure!(
                     by_id.contains_key(&parent.transaction),
                     "missing parent in complete generator"
@@ -487,7 +680,7 @@ impl LoadedGenerator {
                 anyhow::ensure!(
                     match by_id.get(&id) {
                         Some(&(_, expected)) => source == Some(expected),
-                        None => source != Some(generator),
+                        None => extent == Extent::SingleRecord || source != Some(generator),
                     },
                     "missing or misplaced relation endpoint"
                 );
@@ -519,6 +712,7 @@ impl LoadedGenerator {
         }
         let leaves = transactions
             .len()
+            .div_ceil(SCAN_LEAVES)
             .max(1)
             .checked_next_power_of_two()
             .ok_or_else(|| anyhow::anyhow!("transaction index too large"))?;
@@ -533,13 +727,15 @@ impl LoadedGenerator {
         }
         for (i, tx) in transactions.iter().enumerate() {
             checkpoint().await;
-            max_end[leaves + i] = tx.end;
+            let leaf = &mut max_end[leaves + i / SCAN_LEAVES];
+            *leaf = (*leaf).max(tx.end);
         }
         for i in (1..leaves).rev() {
             checkpoint().await;
             max_end[i] = max_end[i * 2].max(max_end[i * 2 + 1]);
         }
         Ok(Self {
+            extent,
             rows: Arc::new(rows),
             parents,
             parent_labels,
@@ -641,7 +837,7 @@ impl LoadedGenerator {
     ) -> anyhow::Result<bool> {
         anyhow::ensure!(start <= end, "transaction window is reversed");
         let limit = self.transactions.partition_point(|tx| tx.begin <= end);
-        Ok(self.visit_node(1, 0, self.leaves, start, limit, &mut visitor))
+        Ok(self.visit_node(1, 0, self.leaves * SCAN_LEAVES, start, limit, &mut visitor))
     }
 
     fn visit_node<'a>(
@@ -688,14 +884,6 @@ fn transaction_attributes_bytes<'a>(
             .saturating_add(attribute.key.capacity() as u64)
             .saturating_add(memory.value(&attribute.value))
     })
-}
-
-fn name_bytes(name: &smol_str::SmolStr) -> u64 {
-    if name.is_heap_allocated() {
-        (name.len() + 2 * std::mem::size_of::<usize>()) as u64
-    } else {
-        0
-    }
 }
 
 fn attributes_bytes<'a>(

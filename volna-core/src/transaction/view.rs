@@ -318,7 +318,7 @@ pub fn view(
     selected_stage: Option<TransactionRef>,
     prefs: &ViewPrefs,
 ) -> Option<TxView> {
-    let generator = doc.resident_generator(track)?;
+    let generator = doc.record_generator(track, id)?;
     let tx = generator.transaction(id)?;
     let owner = super::attributes::AttributeOwner::new(
         track,
@@ -340,7 +340,8 @@ pub fn view(
         clock_duration(clock, begin, end)
             .unwrap_or_else(|| format_time(end.saturating_sub(begin) as f64, base))
     };
-    let palette = generator.palette();
+    let source = doc.projected_generator(track).unwrap_or(&generator);
+    let palette = source.palette();
     let limit = prefs.detail_items.clamp(1, 1000);
 
     let point_kind = crate::data::points::PointKind::from_generator(&declaration.kind);
@@ -371,7 +372,7 @@ pub fn view(
             .last()
             .map(|s| budget.text(s))
             .unwrap_or_default(),
-        ordinal: generator.transaction_ordinal(id).unwrap_or(0),
+        ordinal: source.transaction_ordinal(id).unwrap_or(0),
         id,
         label,
         status: tx.status,
@@ -448,7 +449,7 @@ pub fn view(
     let mut stages = stages(
         tx,
         palette,
-        generator.stage_order(identity.ordinal),
+        generator.stage_order(generator.transaction_ordinal(id)?),
         stage_limit,
         duration,
         (&time, &elapsed),
@@ -1085,12 +1086,17 @@ fn related(
         if !budget.slot(&mut rows) {
             break;
         }
-        let resident = target
-            .generator
-            .and_then(|generator| doc.table_rows(track.with(generator))?.ok());
+        let resident = target.generator.and_then(|generator| {
+            let other = track.with(generator);
+            doc.table_rows(other)
+                .and_then(Result::ok)
+                .and_then(|rows| rows.transaction(target.transaction))
+                .or_else(|| {
+                    doc.projected_generator(other)?
+                        .transaction(target.transaction)
+                })
+        });
         let label = resident
-            .as_ref()
-            .and_then(|g| g.transaction(target.transaction))
             .and_then(|tx| tx.attributes.iter().find(|a| a.key == LABEL_ATTRIBUTE))
             .map(|a| budget.value(&a.value, Radix::Dec).0)
             .filter(|label| !label.is_empty())
@@ -1151,7 +1157,7 @@ pub fn copy_tsv(
     limit: usize,
 ) -> anyhow::Result<String> {
     let generator = doc
-        .resident_generator(track)
+        .record_generator(track, id)
         .ok_or_else(|| anyhow::anyhow!("Record is not loaded."))?;
     let tx = generator
         .transaction(id)

@@ -37,7 +37,7 @@ pub struct ParentTrace {
     state: ParentTraceState,
     nodes: Vec<ParentNode>,
     seen: HashSet<TransactionLocation>,
-    held: HashSet<Traced<TrackRef>>,
+    held: HashSet<(Traced<TrackRef>, TransactionRef)>,
     next: Option<(Traced<TrackRef>, TransactionRef)>,
 }
 
@@ -53,8 +53,8 @@ impl ParentTrace {
     }
 
     pub(crate) fn clear(&mut self, doc: &mut Document) {
-        for track in self.held.drain() {
-            doc.release_track(track);
+        for (track, id) in self.held.drain() {
+            doc.release_record(track, id);
         }
         *self = Self::default();
     }
@@ -97,16 +97,16 @@ impl ParentTrace {
                     return;
                 }
             };
-            if !self.held.contains(&track) {
-                if let Err(error) = doc.retain_track(track) {
+            if !self.held.contains(&(track, id)) {
+                if let Err(error) = doc.retain_record(track, id) {
                     self.fail(doc, format!("Cannot load parent #{}: {error}", id.0));
                     return;
                 }
-                doc.retry_track(track);
-                self.held.insert(track);
+                doc.retry_record(track, id);
+                self.held.insert((track, id));
             }
-            let Some(generator) = doc.resident_generator(track) else {
-                if let Some(TrackLoadState::Failed(error)) = doc.track(track) {
+            let Some(generator) = doc.record_generator(track, id) else {
+                if let Some(TrackLoadState::Failed(error)) = doc.record_state(track, id) {
                     let error = format!("Cannot load parent #{}: {error}", id.0);
                     self.fail(doc, error);
                 }

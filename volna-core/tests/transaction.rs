@@ -2494,3 +2494,109 @@ fn large_lifeline_covers_full_range_and_balanced_aligns_cursor_and_events() {
         "Balanced event tick ({event_pos}) must align with second stage start ({second_start})"
     );
 }
+
+#[test]
+fn dependencies_on_embedded_activity_draw_arrows_and_open_the_owning_instruction() {
+    use vtr::{Recorder, SourceOptions};
+    let file = tempfile::Builder::new().suffix(".vtr").tempfile().unwrap();
+    let mut writer = vtr::Writer::create(file.path()).unwrap();
+    let work = writer
+        .transactions::<()>(SourceOptions::new("work", None), "WORK")
+        .unwrap();
+    let kind = writer.intern("depends_on").unwrap();
+    let name = writer.intern("run").unwrap();
+    let producer = writer.begin_at(work, 0, &(), None).unwrap();
+    let stage = writer
+        .embedded_stage(producer.owner(), 1, name, 0, Some(4), vec![])
+        .unwrap();
+    let event = writer
+        .embedded_event(producer.owner(), 4, name, vec![])
+        .unwrap();
+    writer.end_at(producer, 5, Status::Ok).unwrap();
+    let consumer = writer.begin_at(work, 10, &(), None).unwrap();
+    let input = writer
+        .embedded_event(consumer.owner(), 11, name, vec![])
+        .unwrap();
+    for target in [stage, stage, event, input] {
+        writer.relate(kind, consumer.id(), target, vec![]).unwrap();
+    }
+    writer.relate(kind, stage, input, vec![]).unwrap();
+    writer
+        .relate(kind, consumer.id(), consumer.id(), vec![])
+        .unwrap();
+    writer.end_at(consumer, 15, Status::Ok).unwrap();
+    for start in 20..120 {
+        let tx = writer.begin_at(work, start, &(), None).unwrap();
+        writer.end_at(tx, start + 1, Status::Ok).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    let mut app = App::new();
+    app.set_session(OpenSpec::Path(file.path().into()).open().unwrap());
+    let track = TrackRef(work.id());
+    app.handle(Command::OpenPipeline { track: a(track) });
+    let pipeline = app.panels.focused_id();
+    complete_pending(&mut app);
+    frame(&mut app, pipeline);
+    let inspector = show(&mut app, pipeline, track, consumer.id());
+    complete_pending(&mut app);
+    app.doc.shared.viewport.set(Viewport {
+        start: 0.,
+        end: 40.,
+    });
+    frame(&mut app, pipeline);
+    let has_outgoing_arrow = |app: &App, from, to| {
+        let layout = app.panels.pipeline(pipeline).unwrap().last_layout();
+        let center = |row| layout.row_y(row) + layout.rows.row_px * 0.5;
+        let outgoing = Theme::one_dark().tx_relation_out;
+        app.scene().prims.iter().any(|prim| {
+            let volna_core::scene::Prim::Lines {
+                segments, color, ..
+            } = prim
+            else {
+                return false;
+            };
+            *color == outgoing
+                && segments
+                    .iter()
+                    .any(|[a, b]| a.y == center(from) && b.y == center(to))
+        })
+    };
+    assert!(has_outgoing_arrow(&app, 1, 0));
+    let related = view(&app, inspector).related;
+    assert_eq!(related.total, 6);
+    for (id, count) in [(stage, 3), (event, 1), (input, 1), (consumer.id(), 1)] {
+        assert_eq!(
+            related
+                .rows
+                .iter()
+                .filter(|link| link.target.transaction.0 == id)
+                .count(),
+            count
+        );
+    }
+    for id in [stage, event] {
+        app.handle(Command::Transaction(
+            inspector,
+            TransactionCommand::Jump {
+                track: a(track),
+                id: TransactionRef(id),
+            },
+        ));
+        complete_pending(&mut app);
+        let owner = view(&app, inspector);
+        assert_eq!(owner.timing.begin, 0);
+        assert_eq!(owner.identity.ordinal, 0);
+        assert_eq!(
+            app.panels
+                .pipeline(pipeline)
+                .unwrap()
+                .selected_row(&app.doc),
+            Some(0)
+        );
+    }
+    select(&mut app, pipeline, track, producer.id());
+    complete_pending(&mut app);
+    frame(&mut app, pipeline);
+    assert!(has_outgoing_arrow(&app, 0, 1));
+}

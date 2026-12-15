@@ -1805,7 +1805,7 @@ mod text_tests {
                     let Rows::Ready(rows) = pipeline.rows(&ws.app.doc) else {
                         panic!("loaded pipeline");
                     };
-                    assert_eq!(PipelineModel::label(rows.get(0).unwrap().1), label);
+                    assert_eq!(PipelineModel::label(&rows.get(0).unwrap().1), label);
                     cx.notify();
                 })
                 .unwrap();

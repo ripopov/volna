@@ -27,18 +27,72 @@ impl std::ops::Deref for LocalReader {
     }
 }
 
-pub struct TableLoader {
+/// A projection is needed until its last reader releases the request.
+pub struct ProjectionRequest {
+    pub track: TrackRef,
+    pub request_id: u64,
+    reader: std::sync::Weak<()>,
+}
+
+impl ProjectionRequest {
+    #[must_use]
+    pub fn new(track: TrackRef, request_id: u64, reader: &Arc<()>) -> Self {
+        Self {
+            track,
+            request_id,
+            reader: Arc::downgrade(reader),
+        }
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.reader.strong_count() != 0
+    }
+
+    pub fn check_active(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_active(), "projection cancelled");
+        Ok(())
+    }
+}
+
+pub struct TransactionLoader {
     reader: Arc<LocalReader>,
     track: TrackRef,
     pub(crate) budget: Option<crate::remote::memory::MemoryBudget>,
 }
 
-impl TableLoader {
+impl TransactionLoader {
+    /// Small sources can share one complete generator across panels.
+    #[must_use]
+    pub fn prefers_projection(&self) -> bool {
+        const SMALL_TRACK_BLOCKS: usize = 64;
+        self.reader
+            .transaction_blocks(self.track.0)
+            .nth(SMALL_TRACK_BLOCKS)
+            .is_some()
+    }
+
+    pub fn record(&self, id: super::transactions::TransactionRef) -> anyhow::Result<LoadedTrack> {
+        super::vtr_transactions::load_record(&self.reader, self.track, id, self.budget.as_ref())
+    }
+
+    /// One result per distinct requested source, in input order.
+    #[must_use]
+    pub fn pipelines(
+        &self,
+        requests: &[ProjectionRequest],
+        scale: u64,
+    ) -> Vec<anyhow::Result<super::pipeline::PipelineSource>> {
+        super::pipeline::project(&self.reader, requests, scale, self.budget.as_ref())
+    }
+
+    #[must_use]
+    pub fn memory_budget(&self) -> Option<&crate::remote::memory::MemoryBudget> {
+        self.budget.as_ref()
+    }
+
     pub fn load(self) -> anyhow::Result<TablePreview> {
-        let mut rows = super::vtr_transactions::load_table(&self.reader, self.track)?;
-        if let Some(budget) = self.budget {
-            rows.reserve_table(&budget)?;
-        }
+        let rows =
+            super::vtr_transactions::load_table(&self.reader, self.track, self.budget.as_ref())?;
         Ok(TablePreview {
             reader: self.reader,
             rows: Arc::new(rows),
@@ -60,15 +114,12 @@ impl TablePreview {
     }
 
     pub fn upgrade(&self) -> anyhow::Result<LoadedTrack> {
-        let mut track = super::vtr_transactions::load_track(
+        super::vtr_transactions::load_track(
             &self.reader,
             self.rows.generator(),
             Some(&self.rows),
-        )?;
-        if let Some(budget) = self.rows.memory_budget() {
-            track.reserve(&budget)?;
-        }
-        Ok(track)
+            self.rows.memory_budget().as_ref(),
+        )
     }
 }
 
@@ -139,9 +190,9 @@ impl LocalSession {
         for value in reader.declarations().values() {
             let value = match value {
                 vtr::Value::Ref(id) => values[id.0 as usize].clone(),
-                value => SharedValue::new(super::vtr_transactions::project_value(
-                    &reader, &values, value,
-                )),
+                value => {
+                    SharedValue::new(super::vtr_values::project_value(&reader, &values, value))
+                }
             };
             values.push(value);
         }
@@ -507,7 +558,7 @@ fn build_hierarchy(reader: Arc<LocalReader>) -> anyhow::Result<Hierarchy> {
                 root: node.parent.is_none(),
                 kind: source.reader.string(kind).expect("generator kind").into(),
                 track: TrackRef(id.0),
-                attributes: super::vtr_transactions::attributes(&source.reader, &node.attributes),
+                attributes: super::vtr_values::attributes(&source.reader, &node.attributes),
             }
         })
         .collect();
@@ -628,14 +679,14 @@ impl Session for LocalSession {
             |w| vtr::activity::build(&self.reader, w, options),
         )
     }
-    fn table_loader(&self, track: TrackRef) -> Option<TableLoader> {
+    fn transaction_loader(&self, track: TrackRef) -> Option<TransactionLoader> {
         let source = self.reader.declarations().generators.get(track.0).ok()?;
         if source.kind != vtr::RecordKind::Transaction
             || self.reader.completion() != vtr::Completion::Complete
         {
             return None;
         }
-        Some(TableLoader {
+        Some(TransactionLoader {
             reader: self.reader.clone(),
             track,
             budget: None,
@@ -643,12 +694,19 @@ impl Session for LocalSession {
     }
 
     fn load_track(&self, track: TrackRef) -> anyhow::Result<LoadedTrack> {
+        self.load_track_with_budget(track, None)
+    }
+    fn load_track_with_budget(
+        &self,
+        track: TrackRef,
+        budget: Option<&crate::remote::memory::MemoryBudget>,
+    ) -> anyhow::Result<LoadedTrack> {
         anyhow::ensure!(
             self.tracks.iter().any(|t| t.id == track),
             "unknown transaction track {}",
             track.0
         );
-        super::vtr_transactions::load_track(&self.reader, track, None)
+        super::vtr_transactions::load_track(&self.reader, track, None, budget)
     }
     fn tracks(&self) -> &[super::transactions::Track] {
         &self.tracks

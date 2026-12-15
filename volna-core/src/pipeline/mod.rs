@@ -20,6 +20,7 @@ pub mod paint;
 pub mod palette;
 mod raster;
 mod row_set;
+pub use row_set::{PrepareRows, PreparedRows};
 mod selection;
 mod stage_layout;
 pub mod stages;

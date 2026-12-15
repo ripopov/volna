@@ -8,8 +8,9 @@ use web_time::Instant;
 
 use crate::clock::ClockKey;
 use crate::document::{Document, RecordRange, TxSelection};
-use crate::trace::{Rescale, Retime};
+use crate::trace::{Rescale, Retime, Traced};
 use crate::wave::viewport::Viewport;
+use volna_trace::data::transactions::{TrackRef, TransactionRef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Link {
@@ -33,6 +34,19 @@ pub enum LinkDim {
     Viewport,
     Cursor,
     Transaction,
+}
+
+pub(crate) struct PendingReveal {
+    pub track: Traced<TrackRef>,
+    pub id: TransactionRef,
+    selection: Option<TxSelection>,
+    viewport: Viewport,
+}
+
+impl PendingReveal {
+    pub fn is_current(&self, nav: &NavState, doc: &Document) -> bool {
+        nav.selection(doc) == self.selection && nav.viewport_state(doc).target() == self.viewport
+    }
 }
 
 #[derive(Clone)]
@@ -201,6 +215,23 @@ impl NavState {
             self.local_selection = selection;
             self.local_selection_range = range;
             changed
+        }
+    }
+
+    pub(crate) fn request_reveal(
+        &mut self,
+        doc: &Document,
+        track: Traced<TrackRef>,
+        id: TransactionRef,
+    ) -> PendingReveal {
+        // A pinned record takes precedence over the linked selection until the user navigates.
+        let selection = self.selection(doc);
+        self.did_reveal_selection(selection);
+        PendingReveal {
+            track,
+            id,
+            selection,
+            viewport: self.viewport_state(doc).target(),
         }
     }
 

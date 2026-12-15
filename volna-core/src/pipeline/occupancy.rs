@@ -9,7 +9,7 @@ use super::{
 use crate::{scene::PresenceMask, wave::viewport::Viewport};
 use std::ops::Range;
 use volna_trace::{
-    data::transactions::{Status, Transaction},
+    data::transactions::{Status, Transaction, TransactionStage},
     remote::memory::{MemoryBudget, Reservation},
 };
 
@@ -59,6 +59,36 @@ pub(crate) trait TransactionTable {
         self.len() == 0
     }
     fn get(&self, index: usize) -> &Transaction;
+    fn stage_times(
+        &self,
+        index: usize,
+    ) -> impl Iterator<Item = (&TransactionStage, u64, Option<u64>)> {
+        self.get(index)
+            .stages
+            .iter()
+            .map(|stage| (stage, stage.begin, stage.end))
+    }
+    fn geometry(&self, index: usize) -> std::borrow::Cow<'_, Transaction> {
+        std::borrow::Cow::Borrowed(self.get(index))
+    }
+}
+
+impl TransactionTable for crate::data::loaded_tracks::LoadedGenerator {
+    fn len(&self) -> usize {
+        self.transactions().len()
+    }
+    fn get(&self, index: usize) -> &Transaction {
+        &self.transactions()[index]
+    }
+    fn stage_times(
+        &self,
+        index: usize,
+    ) -> impl Iterator<Item = (&TransactionStage, u64, Option<u64>)> {
+        self.pipeline_stage_times(index)
+    }
+    fn geometry(&self, index: usize) -> std::borrow::Cow<'_, Transaction> {
+        self.pipeline_row(index)
+    }
 }
 
 impl TransactionTable for [Transaction] {
@@ -86,10 +116,24 @@ pub(crate) struct RowIndex {
     nodes: Vec<Node>,
     spans: Vec<Span>,
     leaves: usize,
+    block: usize,
     reservation: Option<Reservation>,
 }
 
 impl RowIndex {
+    pub(super) fn available_bytes(budget: Option<&MemoryBudget>) -> usize {
+        let bytes = budget.map_or(INDEX_LIMIT, |b| {
+            (INDEX_LIMIT as u64)
+                .min(b.limit().saturating_sub(b.used()))
+                .min(b.object_limit()) as usize
+        });
+        if bytes < 2 * size_of::<Node>() {
+            0
+        } else {
+            bytes
+        }
+    }
+
     pub(crate) fn build_sync<T: TransactionTable + ?Sized>(
         records: &T,
         budget: Option<&MemoryBudget>,
@@ -135,21 +179,21 @@ impl RowIndex {
         if records.is_empty() {
             return None;
         }
-        let leaves = records.len().div_ceil(BLOCK).checked_next_power_of_two()?;
-        let count = leaves.checked_mul(2)?;
-        let node_bytes = count.checked_mul(std::mem::size_of::<Node>())?;
-        let worst = count
-            .checked_mul(FRAGMENTS * std::mem::size_of::<Span>())?
-            .checked_add(node_bytes)?
-            .min(INDEX_LIMIT);
-        let limit = budget.map_or(worst as u64, |b| {
-            (worst as u64)
-                .min(b.limit().saturating_sub(b.used()))
-                .min(b.object_limit())
-        }) as usize;
-        if node_bytes > limit {
-            return None;
+        let available = Self::available_bytes(budget);
+        // Keep the hierarchy when the preferred leaves would exhaust the
+        // budget. Leaf queries still inspect the exact records.
+        let mut block = BLOCK;
+        let mut leaves = records.len().div_ceil(block).checked_next_power_of_two()?;
+        while leaves > available / (2 * size_of::<Node>()) {
+            if leaves == 1 {
+                return None;
+            }
+            leaves /= 2;
+            block = block.checked_mul(2)?;
         }
+        let count = leaves * 2;
+        let node_bytes = count * size_of::<Node>();
+        let limit = available.min(node_bytes + count * FRAGMENTS * size_of::<Span>());
         let reservation = match budget {
             Some(b) => Some(
                 b.reserve_object("the pipeline row index", limit as u64)
@@ -167,15 +211,16 @@ impl RowIndex {
             nodes,
             spans: Vec::new(),
             leaves,
+            block,
             reservation,
         };
         let max_spans = (limit - node_bytes) / std::mem::size_of::<Span>();
         let mut union = Vec::with_capacity(FRAGMENTS + 1);
         let len = records.len();
-        let leaf_count = len.div_ceil(BLOCK);
+        let leaf_count = len.div_ceil(block);
         for leaf in 0..leaf_count {
-            let start = leaf * BLOCK;
-            let end = (start + BLOCK).min(len);
+            let start = leaf * block;
+            let end = (start + block).min(len);
             let mut node = Node::default();
             union.clear();
             let mut complete = true;
@@ -187,7 +232,7 @@ impl RowIndex {
                 node.min_end = node.min_end.min(tx.end);
                 node.max_end = node.max_end.max(tx.end);
                 node.aborted |= tx.status == Status::Aborted;
-                for span in filtered_geometry(tx, stage_filter) {
+                for span in filtered_geometry(tx, records.stage_times(idx), stage_filter) {
                     checkpoint().await;
                     node.begin = node.begin.min(span.begin);
                     node.end = node.end.max(span.end);
@@ -292,7 +337,7 @@ impl RowIndex {
     ) {
         self.visit_pixels(
             1,
-            0..self.leaves * BLOCK,
+            0..self.leaves * self.block,
             records,
             offset,
             stage_filter,
@@ -381,7 +426,7 @@ impl RowIndex {
         map: &PixelMap,
         mask: &mut PresenceMask,
     ) {
-        self.visit_aborted(1, 0..self.leaves * BLOCK, records, offset, map, mask);
+        self.visit_aborted(1, 0..self.leaves * self.block, records, offset, map, mask);
     }
 
     fn visit_aborted<T: TransactionTable + ?Sized>(
@@ -474,9 +519,9 @@ impl RowIndex {
             center,
         };
         let mut activity = Activity::default();
-        self.count_activity(1, 0..self.leaves * BLOCK, &query, &mut activity);
+        self.count_activity(1, 0..self.leaves * self.block, &query, &mut activity);
         let mut best = (u8::MAX, f64::INFINITY, f64::INFINITY, usize::MAX);
-        self.nearest(1, 0..self.leaves * BLOCK, &query, &mut best);
+        self.nearest(1, 0..self.leaves * self.block, &query, &mut best);
         activity.target = (best.3 != usize::MAX).then_some(best.3);
         activity
     }
@@ -491,7 +536,7 @@ impl RowIndex {
         let mut visited = 0usize;
         self.walk_overlapping(
             1,
-            0..self.leaves * BLOCK,
+            0..self.leaves * self.block,
             records,
             view,
             limit,
@@ -592,7 +637,7 @@ impl RowIndex {
             }
         } else if i >= self.leaves {
             for idx in rows.start..end {
-                let tx = records.get(idx);
+                let tx = &*records.geometry(idx);
                 if !tx_overlaps_view(tx, view) {
                     continue;
                 }
@@ -657,7 +702,7 @@ impl RowIndex {
         }
         if i >= self.leaves {
             for idx in rows.start..end {
-                let tx = records.get(idx);
+                let tx = &*records.geometry(idx);
                 if !tx_overlaps_view(tx, view) {
                     continue;
                 }
@@ -738,19 +783,21 @@ struct ActivityQuery<'a, T: TransactionTable + ?Sized, M: Fn(usize) -> usize> {
 
 fn filtered_geometry<'a>(
     tx: &'a Transaction,
+    stages: impl Iterator<Item = (&'a TransactionStage, u64, Option<u64>)> + 'a,
     stage_filter: Option<StageAnchorFilter<'a>>,
 ) -> impl Iterator<Item = Span> + 'a {
-    tx.stages
-        .iter()
-        .filter(move |s| stage_filter.is_none_or(|f| !f.is_stage_hidden(s)))
-        .map(|s| Span {
-            begin: s.begin,
-            end: s.end.unwrap_or(tx.end).max(s.begin),
+    let mut stages = stages.peekable();
+    let fallback = stages.peek().is_none().then_some(Span {
+        begin: tx.begin,
+        end: tx.end,
+    });
+    stages
+        .filter(move |(stage, _, _)| stage_filter.is_none_or(|f| !f.is_stage_hidden(stage)))
+        .map(|(_, begin, end)| Span {
+            begin,
+            end: end.unwrap_or(tx.end).max(begin),
         })
-        .chain(tx.stages.is_empty().then_some(Span {
-            begin: tx.begin,
-            end: tx.end,
-        }))
+        .chain(fallback)
 }
 
 fn insert(union: &mut Vec<Span>, span: Span) {
@@ -808,7 +855,7 @@ fn raster_source_range_filtered<T: TransactionTable + ?Sized>(
             continue;
         };
         let tx = records.get(row);
-        for span in filtered_geometry(tx, stage_filter) {
+        for span in filtered_geometry(tx, records.stage_times(row), stage_filter) {
             if let Some(x) = map.x.interval(span.begin, span.end) {
                 mask.fill(x, y.clone());
             }
@@ -895,7 +942,9 @@ mod tests {
             .collect();
         let index = build(&records, None).unwrap();
         assert!(index.nodes.iter().any(|n| n.len == INCOMPLETE));
+        let constrained = build(&records, Some(&MemoryBudget::new(512))).unwrap();
         for case in 0..120 {
+            let index = if case % 3 == 0 { &constrained } else { &index };
             let scale = [1.0, 1.25, 1.5, 2.0][case % 4];
             let ui_zoom = [0.75, 1.0, 1.5][case % 3];
             let map = PixelMap::new(

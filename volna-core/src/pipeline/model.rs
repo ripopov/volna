@@ -24,7 +24,7 @@ use crate::data::loaded_tracks::LoadedGenerator;
 use crate::document::{Document, TrackLoadState, TxSelection};
 use crate::geometry::{Modifiers, MouseButton, Point, Rect};
 use crate::marker::LaneHit;
-use crate::nav::{Link, NavState, Tween};
+use crate::nav::{Link, NavState, PendingReveal, Tween};
 use crate::panels::PanelId;
 use crate::theme::Theme;
 use crate::trace::{TraceId, Traced};
@@ -203,9 +203,14 @@ impl Prop {
     }
 }
 
+// Small edits can complete within a frame. Large indexes must never be
+// constructed by a read-only query on the UI thread.
+const BACKGROUND_ROWS: usize = 16_384;
+
 enum VisibleStatus<'a> {
     ReadyMatched,
     ReadyNeedsRebuild,
+    Prepare,
     Loading,
     Failed(&'a str),
     Unresolved,
@@ -242,9 +247,13 @@ pub struct PipelineModel {
     suggested_order_stage: Option<String>,
     suggestion_cache_key: Option<(u64, u64, u64)>,
     opening: Option<super::opening::OpeningView>,
+    pending_reveal: Option<PendingReveal>,
     palette: StagePalette,
     badges: SourceBadges,
     merged: MergedRows,
+    selected_detail: Option<(Traced<TrackRef>, TransactionRef)>,
+    preparing: Option<Arc<super::PrepareRows>>,
+    preparation_error: Option<String>,
     disjoint_notice: Option<String>,
     budget: Option<MemoryBudget>,
     layout: PipelineLayout,
@@ -305,9 +314,13 @@ impl PipelineModel {
             suggested_order_stage: None,
             suggestion_cache_key: None,
             opening: None,
+            pending_reveal: None,
             palette: StagePalette::default(),
             badges,
             merged: MergedRows::default(),
+            selected_detail: None,
+            preparing: None,
+            preparation_error: None,
             disjoint_notice: None,
             budget: None,
             layout: PipelineLayout::default(),
@@ -417,7 +430,7 @@ impl PipelineModel {
         if !self.attached {
             return SourceLoadStatus::Unavailable;
         }
-        match doc.track(track) {
+        match doc.pipeline_track(track) {
             Some(TrackLoadState::Ready(loaded)) => SourceLoadStatus::Ready {
                 count: loaded
                     .generators
@@ -447,7 +460,7 @@ impl PipelineModel {
     ) -> Option<(TraceId, &'a [Arc<LoadedGenerator>])> {
         let source = self.sources.get(source_index)?;
         let track = source.track.track()?;
-        match doc.track(track) {
+        match doc.pipeline_track(track) {
             Some(TrackLoadState::Ready(loaded)) => Some((track.trace, &loaded.generators)),
             _ => None,
         }
@@ -488,9 +501,13 @@ impl PipelineModel {
 
     pub(crate) fn cancel_opening(&mut self) {
         self.opening = None;
+        self.pending_reveal = None;
     }
 
     pub(crate) fn initialize_view(&mut self, doc: &mut Document) -> bool {
+        if self.pending_reveal.is_some() {
+            return self.finish_pending_reveal(doc, Instant::now());
+        }
         let Some(size) = self.opening.as_ref().and_then(|opening| opening.size) else {
             return false;
         };
@@ -506,7 +523,7 @@ impl PipelineModel {
             self.is_source_effectively_visible(i)
                 && s.track
                     .track()
-                    .is_some_and(|t| matches!(doc.track(t), Some(TrackLoadState::Loading)))
+                    .is_some_and(|t| matches!(doc.pipeline_track(t), Some(TrackLoadState::Loading)))
         }) {
             return false;
         }
@@ -516,7 +533,7 @@ impl PipelineModel {
                 return false;
             };
             set.get(0)
-                .map(|(_, first)| (first.begin, super::opening::fallback_time_unit(first)))
+                .map(|(_, first)| (first.begin, super::opening::fallback_time_unit(&first)))
         };
         self.opening = None;
         let Some((first_begin, fallback_unit)) = first_info else {
@@ -562,9 +579,9 @@ impl PipelineModel {
         let mut retained = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
             if let Some(track) = source.track.track() {
-                if let Err(err) = doc.retain_track(track) {
+                if let Err(err) = doc.retain_pipeline(track) {
                     for prev in retained {
-                        doc.release_track(prev);
+                        doc.release_pipeline(prev);
                     }
                     return Err(err);
                 }
@@ -580,13 +597,55 @@ impl PipelineModel {
         if !self.attached {
             return;
         }
+        if let Some((track, id)) = self.selected_detail.take() {
+            doc.release_record(track, id);
+        }
+        // Keep the last reference to large sources until the worker can
+        // destroy their rows, including hidden sources absent from the merge.
+        let mut retiring = Vec::new();
         for source in &self.sources {
             if let Some(track) = source.track.track() {
-                doc.release_track(track);
+                if let Some(TrackLoadState::Ready(loaded)) = doc.pipeline_track(track) {
+                    retiring.extend(
+                        loaded
+                            .generators
+                            .iter()
+                            .filter(|g| g.transactions().len() >= BACKGROUND_ROWS)
+                            .cloned(),
+                    );
+                }
+                doc.release_pipeline(track);
             }
         }
         self.attached = false;
+        self.pending_reveal = None;
+        self.preparing = None;
+        self.preparation_error = None;
         self.merged.clear();
+        if !retiring.is_empty() {
+            crate::background::retire(retiring);
+        }
+    }
+
+    /// Dependency arrows need the selected owner's links even when no
+    /// inspector is following this panel's selection.
+    pub(crate) fn sync_selected_detail(&mut self, doc: &mut Document) {
+        let wanted = self.nav.selection(doc).and_then(|selection| {
+            doc.projected_generator(selection.track)?;
+            self.selected_row(doc)?;
+            Some((selection.track, selection.id))
+        });
+        if self.selected_detail == wanted {
+            return;
+        }
+        if let Some((track, id)) = self.selected_detail.take() {
+            doc.release_record(track, id);
+        }
+        if let Some((track, id)) = wanted
+            && doc.retain_record(track, id).is_ok()
+        {
+            self.selected_detail = wanted;
+        }
     }
 
     #[must_use]
@@ -687,9 +746,9 @@ impl PipelineModel {
                     let mut newly_retained = Vec::new();
                     for &track in &new_tracks {
                         if !old_tracks.contains(&track) {
-                            if let Err(err) = doc.retain_track(track) {
+                            if let Err(err) = doc.retain_pipeline(track) {
                                 for prev in newly_retained {
-                                    doc.release_track(prev);
+                                    doc.release_pipeline(prev);
                                 }
                                 return Err(err);
                             }
@@ -698,7 +757,7 @@ impl PipelineModel {
                     }
                     for &track in &old_tracks {
                         if !new_tracks.contains(&track) {
-                            doc.release_track(track);
+                            doc.release_pipeline(track);
                         }
                     }
                 }
@@ -755,7 +814,7 @@ impl PipelineModel {
         if self.attached
             && let Some(resolved) = track.track()
         {
-            doc.retain_track(resolved)?;
+            doc.retain_pipeline(resolved)?;
         }
         self.note_sources_before("Add pipeline source");
         let slot = self.next_color_slot;
@@ -785,7 +844,7 @@ impl PipelineModel {
         if self.attached
             && let Some(track) = removed.track.track()
         {
-            doc.release_track(track);
+            doc.release_pipeline(track);
         }
         self.focused_source = match self.focused_source {
             Some(f) if f == index => {
@@ -1152,7 +1211,7 @@ impl PipelineModel {
         let use_sort_meta =
             !self.order.is_start() && (filter.is_none() || self.order.follow_sort_key);
         let meta = use_sort_meta.then(|| set.sort_meta(row)).flatten();
-        Some(row_anchor_time(tx, meta, filter))
+        Some(row_anchor_time(&tx, meta, filter))
     }
 
     #[must_use]
@@ -1187,7 +1246,7 @@ impl PipelineModel {
                 let Some(track) = source.track.track() else {
                     continue;
                 };
-                let Some(TrackLoadState::Ready(loaded)) = doc.track(track) else {
+                let Some(TrackLoadState::Ready(loaded)) = doc.pipeline_track(track) else {
                     continue;
                 };
                 for g in &loaded.generators {
@@ -1294,7 +1353,7 @@ impl PipelineModel {
     }
 
     fn clamp_and_follow_after_visibility_change(&mut self, doc: &Document) {
-        if !self.laid_out() {
+        if !self.laid_out() || !matches!(self.rows(doc), Rows::Ready(_)) {
             return;
         }
         let zoom = self.layout.zoom;
@@ -1334,7 +1393,7 @@ impl PipelineModel {
                 any_unresolved = true;
                 continue;
             };
-            match doc.track(track) {
+            match doc.pipeline_track(track) {
                 Some(TrackLoadState::Ready(loaded)) => {
                     ready_gens += loaded.generators.len();
                     for g in &loaded.generators {
@@ -1361,6 +1420,21 @@ impl PipelineModel {
                 .merged
                 .order_matches(&self.order, resolved, primary_lane);
 
+        if total_rows >= BACKGROUND_ROWS {
+            if any_loading {
+                return VisibleStatus::Loading;
+            }
+            if (!self.order.is_start() || ready_gens > 1 || !self.stage_visibility.is_empty())
+                && (!matched
+                    || !self.merged.visibility_matches(
+                        &self.stage_visibility,
+                        primary_lane,
+                        self.budget.as_ref(),
+                    ))
+            {
+                return VisibleStatus::Prepare;
+            }
+        }
         if ready_gens > 0 && total_rows > 0 {
             return if matched {
                 VisibleStatus::ReadyMatched
@@ -1402,7 +1476,7 @@ impl PipelineModel {
             let Some(track) = source.track.track() else {
                 continue;
             };
-            if let Some(TrackLoadState::Ready(loaded)) = doc.track(track) {
+            if let Some(TrackLoadState::Ready(loaded)) = doc.pipeline_track(track) {
                 for g in &loaded.generators {
                     streams.push(RowStream {
                         source_index: i,
@@ -1415,6 +1489,84 @@ impl PipelineModel {
         streams
     }
 
+    fn wants(&self, work: &super::PrepareRows, doc: &Document) -> bool {
+        let streams = self.collect_visible_streams(doc);
+        work.order == self.order
+            && work.visibility == self.stage_visibility
+            && work.stages == self.order.resolved_stages(&self.palette)
+            && work.lane == self.palette.primary_lane()
+            && work.streams.len() == streams.len()
+            && work.streams.iter().zip(streams).all(|(a, b)| {
+                a.source_index == b.source_index
+                    && a.trace == b.trace
+                    && Arc::ptr_eq(&a.generator, &b.generator)
+            })
+    }
+
+    pub(crate) fn prepare_rows(
+        &mut self,
+        panel: PanelId,
+        doc: &Document,
+    ) -> Option<crate::session::LoadRequest> {
+        if self.preparing.is_some() && self.preparation_error.is_none() {
+            return None;
+        }
+        if !self.attached || !matches!(self.merged_cache_status(doc), VisibleStatus::Prepare) {
+            self.preparation_error = None;
+            self.preparing = None;
+            return None;
+        }
+        if let Some(work) = &self.preparing
+            && self.wants(work, doc)
+        {
+            return None;
+        }
+        self.preparation_error = None;
+        let version = self.merged.version().wrapping_add(1);
+        let work = Arc::new(super::PrepareRows {
+            streams: self.collect_visible_streams(doc),
+            order: self.order.clone(),
+            stages: self.order.resolved_stages(&self.palette).to_vec(),
+            lane: self.palette.primary_lane().to_owned(),
+            visibility: self.stage_visibility.clone(),
+            budget: self.budget.clone(),
+            version,
+        });
+        let reuse = self.merged.take_for_preparation(&work);
+        self.preparing = Some(work.clone());
+        Some(crate::session::LoadRequest::Pipeline { panel, work, reuse })
+    }
+
+    pub(crate) fn accept_rows(
+        &mut self,
+        doc: &Document,
+        work: &Arc<super::PrepareRows>,
+        result: anyhow::Result<Box<super::PreparedRows>>,
+    ) {
+        if !self
+            .preparing
+            .as_ref()
+            .is_some_and(|job| Arc::ptr_eq(job, work))
+        {
+            return;
+        }
+        if !self.wants(work, doc) {
+            self.preparing = None;
+            return;
+        }
+        match result {
+            Ok(rows) => {
+                self.merged = rows.0;
+                self.preparing = None;
+                self.suggestion_cache_key = None;
+                if self.opening.is_none() {
+                    self.follow_after_stage_visibility_change(doc);
+                }
+            }
+            Err(error) => self.preparation_error = Some(error.to_string()),
+        }
+    }
+
     pub(crate) fn sync_merged_cache(&mut self, doc: &Document) {
         if !self.attached {
             self.merged.clear();
@@ -1423,7 +1575,7 @@ impl PipelineModel {
         let resolved = self.order.resolved_stages(&self.palette);
         let primary_lane = self.palette.primary_lane();
         match self.merged_cache_status(doc) {
-            VisibleStatus::ReadyMatched => {}
+            VisibleStatus::ReadyMatched | VisibleStatus::Prepare | VisibleStatus::Loading => {}
             VisibleStatus::AllHidden
                 if self.merged.is_empty()
                     && self
@@ -1454,7 +1606,7 @@ impl PipelineModel {
         let mut by_source = Vec::new();
         for (i, source) in self.sources.iter().enumerate() {
             if let Some(track) = source.track.track()
-                && let Some(TrackLoadState::Ready(loaded)) = doc.track(track)
+                && let Some(TrackLoadState::Ready(loaded)) = doc.pipeline_track(track)
             {
                 all_gens.extend(loaded.generators.iter().cloned());
                 by_source.push((i, loaded.generators.clone()));
@@ -1469,10 +1621,13 @@ impl PipelineModel {
     }
 
     pub fn retry(&mut self, doc: &mut Document) -> bool {
-        let mut retried = false;
+        let mut retried = self.preparation_error.take().is_some();
+        if retried {
+            self.preparing = None;
+        }
         for source in &self.sources {
             if let Some(track) = source.track.track() {
-                retried |= doc.retry_track(track);
+                retried |= doc.retry_pipeline(track);
             }
         }
         retried
@@ -1502,6 +1657,10 @@ impl PipelineModel {
                     self.budget.as_ref(),
                 )))
             }
+            VisibleStatus::Prepare => self
+                .preparation_error
+                .as_deref()
+                .map_or(Rows::Loading, Rows::Failed),
             VisibleStatus::Loading => Rows::Loading,
             VisibleStatus::Failed(error) => Rows::Failed(error),
             VisibleStatus::Unresolved => Rows::Unresolved,
@@ -1670,18 +1829,42 @@ impl PipelineModel {
         id: TransactionRef,
         now: Instant,
     ) -> bool {
-        self.sync_merged_cache(doc);
-        let Some((row, begin, end)) = ({
-            let Rows::Ready(set) = self.rows(doc) else {
-                return false;
-            };
-            set.row_of(track.trace, track.item, id).and_then(|row| {
-                let (_, tx) = set.get(row)?;
-                Some((row, tx.begin, tx.end))
-            })
-        }) else {
+        self.pending_reveal = Some(self.nav.request_reveal(doc, track, id));
+        if self.layout.cells.height() <= 0.0 {
+            self.opening = Some(super::opening::OpeningView::default());
+        }
+        self.finish_pending_reveal(doc, now)
+    }
+
+    fn finish_pending_reveal(&mut self, doc: &mut Document, now: Instant) -> bool {
+        let Some(request) = self.pending_reveal.take() else {
             return false;
         };
+        if !request.is_current(&self.nav, doc) {
+            self.opening = None;
+            return false;
+        }
+        if self.layout.cells.height() <= 0.0 {
+            self.pending_reveal = Some(request);
+            return false;
+        }
+        self.opening = None;
+        self.sync_merged_cache(doc);
+        let set = match self.rows(doc) {
+            Rows::Ready(set) => set,
+            Rows::Loading => {
+                self.pending_reveal = Some(request);
+                return false;
+            }
+            _ => return false,
+        };
+        let Some(row) = set.row_of(request.track.trace, request.track.item, request.id) else {
+            return false;
+        };
+        let Some((_, tx)) = set.header(row) else {
+            return false;
+        };
+        let (begin, end) = (tx.begin, tx.end);
         self.suspend_follow();
         self.center_row(doc, row);
         let pad = ((end.saturating_sub(begin)) as f64 * 0.05).max(1.0);
@@ -1707,10 +1890,10 @@ impl PipelineModel {
         let tick = match self.rows(doc) {
             Rows::Ready(set) => set.get(row).map(|(_, tx)| match boundary {
                 RowBoundary::Start => filter
-                    .and_then(|f| f.first_visible_stage_begin(tx))
+                    .and_then(|f| f.first_visible_stage_begin(&tx))
                     .unwrap_or(tx.begin),
                 RowBoundary::End => filter
-                    .and_then(|f| f.last_visible_stage_end(tx))
+                    .and_then(|f| f.last_visible_stage_end(&tx))
                     .unwrap_or(tx.end),
             }),
             _ => None,
@@ -1817,7 +2000,7 @@ impl PipelineModel {
                     text,
                     " · {} {}",
                     s.name,
-                    self.span_text(doc, s.begin, Self::stage_end(tx, s))
+                    self.span_text(doc, s.begin, Self::stage_end(&tx, s))
                 )
                 .unwrap();
                 if s.lane != self.palette.primary_lane() {
@@ -1828,7 +2011,7 @@ impl PipelineModel {
             }
             None => write!(text, " · {}", self.span_text(doc, tx.begin, tx.end)).unwrap(),
         }
-        let label = Self::label(tx);
+        let label = Self::label(&tx);
         if !label.is_empty() {
             text.push_str(" · ");
             text.push_str(label);
@@ -1854,10 +2037,12 @@ impl PipelineModel {
         device_scale: f64,
     ) -> &PipelineLayout {
         self.sync_merged_cache(doc);
-        let (row_count, failed) = match self.rows(doc) {
-            Rows::Ready(set) => (set.len(), false),
-            Rows::Failed(_) => (0, true),
-            _ => (0, false),
+        let rows = self.rows(doc);
+        let pending = matches!(rows, Rows::Loading);
+        let failed = matches!(rows, Rows::Failed(_));
+        let row_count = match rows {
+            Rows::Ready(set) => set.len(),
+            _ => 0,
         };
         let rulers = self.nav.clocks().rulers(&doc.clocks);
         let input = LayoutInput {
@@ -1904,13 +2089,14 @@ impl PipelineModel {
                 ..input
             });
         }
-        if !self.rows.is_animating() {
+        // The temporary empty layout must not overwrite the user's scroll position.
+        if !pending && !self.rows.is_animating() {
             let unzoomed = self.layout.rows.unzoomed(self.layout.zoom);
             self.rows.set(unzoomed);
         }
         if self.stage_visibility.is_empty() {
             self.merged.clear_visible_index();
-        } else if self.layout.is_overview() {
+        } else if self.layout.is_overview() && row_count < BACKGROUND_ROWS && row_count > 0 {
             self.merged.sync_visible_index(
                 &self.stage_visibility,
                 self.palette.primary_lane(),
@@ -2040,13 +2226,13 @@ impl PipelineModel {
         let (_, tx) = set.get(row)?;
         let t = layout.time_at(&self.nav.viewport(doc), p.x);
         let primary = self.palette.primary_lane();
-        let bands = super::stage_layout::stage_bands(tx, primary);
+        let bands = super::stage_layout::stage_bands(&tx, primary);
         let row_fraction = (p.y - layout.row_y(row)) / layout.rows.row_px;
         let overlay_band =
             super::stage_layout::overlay_band(layout.row_y(row), layout.rows.row_px, layout.zoom);
         let mut best: Option<(usize, bool)> = None;
         for (ix, stage) in tx.stages.iter().enumerate() {
-            let end = Self::stage_end(tx, stage);
+            let end = Self::stage_end(&tx, stage);
             let inside = t >= stage.begin as f64 && (t < end as f64 || stage.begin == end);
             if !inside {
                 continue;
@@ -2484,7 +2670,7 @@ impl PipelineModel {
                 if self.order.is_start() && self.stage_visibility.is_empty() {
                     match (set.get(from_idx), set.get(to_idx)) {
                         (Some((_, from)), Some((_, to))) => {
-                            super::navigator::follow_shift(viewport, from, to)
+                            super::navigator::follow_shift(viewport, &from, &to)
                         }
                         _ => 0.0,
                     }

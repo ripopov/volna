@@ -1,51 +1,83 @@
 //! Project typed records and interned metadata into viewer values.
 
 use super::loaded_tracks::{
-    GeneratorRows, LoadedGenerator, LoadedRelation, LoadedTrack, TransactionLocation,
+    DecodeBudget, Extent, GeneratorRows, LoadBudget, LoadedGenerator, LoadedRelation, LoadedTrack,
+    TransactionLocation,
 };
 use super::transactions::{
-    AttributeValue, Attributes, DEFAULT_LANE, Relation, SharedValue, Track, TrackRef, Transaction,
+    AttributeValue, Attributes, DEFAULT_LANE, Relation, Track, TrackRef, Transaction,
     TransactionAttribute, TransactionEvent, TransactionRef, TransactionStage,
 };
 use super::vtr_source::LocalReader;
-use rayon::prelude::*;
+use super::vtr_values::{attributes, record_attributes, record_label, reserve_attributes};
+use anyhow::Context as _;
+use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use vtr::{NodeData, Reader, Value, schema::TypeKind};
+use vtr::{NodeData, Reader};
+
+// Child payloads can dwarf their owners. Stream them through a single pass
+// so the budget can stop a load even in the middle of one owner's activity.
+fn load_children(
+    reader: &LocalReader,
+    rows: &mut [Transaction],
+    admission: &mut LoadBudget,
+) -> anyhow::Result<()> {
+    let parent = (rows.len() == 1).then(|| rows[0].id.0);
+    admission.charge((rows.len() * 2 * size_of::<(u64, usize)>()) as u64)?;
+    let mut owners = HashMap::new();
+    owners.try_reserve(rows.len())?;
+    owners.extend(rows.iter().enumerate().map(|(i, tx)| (tx.id.0, i)));
+    let mut result = Ok(());
+    reader.records(
+        vtr::RecordQuery {
+            parent,
+            include_logs: false,
+            ..Default::default()
+        },
+        |child| {
+            let Some(&index) = child.parent().and_then(|id| owners.get(&id)) else {
+                return true;
+            };
+            result = add_child(reader, &mut rows[index], &child, admission);
+            result.is_ok()
+        },
+    )?;
+    result?;
+    for row in rows {
+        sort_activity(row);
+    }
+    Ok(())
+}
 
 pub(super) fn load_track(
     reader: &LocalReader,
     track: TrackRef,
     preview: Option<&GeneratorRows>,
+    budget: Option<&crate::remote::memory::MemoryBudget>,
 ) -> anyhow::Result<LoadedTrack> {
-    let mut records = scan_blocks(reader, track, |blocks| {
-        let mut owners = Vec::new();
-        for block in blocks {
-            block.visit(|record| {
-                owners.push(record);
-                true
-            })?;
-        }
-        let with_children: Vec<_> = owners
-            .iter()
-            .filter(|r| !r.child_blocks().is_empty())
-            .cloned()
-            .collect();
-        let mut expansions = reader.expand_many(&with_children)?.into_iter();
-        owners
-            .iter()
-            .map(|record| {
-                let activity = (!record.child_blocks().is_empty()).then(|| {
-                    expansions
-                        .next()
-                        .expect("one expansion per requested owner")
-                });
-                transaction(reader, record, activity, preview)
-            })
-            .collect()
-    })?;
+    let mut admission = LoadBudget::new(budget, preview)?;
+    let mut child_blocks = None;
+    let mut records = Vec::new();
+    // VTR materializes a raw page before the callback can charge the decoded
+    // values. Keep one scan per request, independent of the Rayon pool size.
+    for block in reader.transaction_blocks(track.0) {
+        let mut result = Ok(());
+        block.visit(|record| {
+            result = admission
+                .decode_row(|budget| {
+                    transaction(reader, &record, preview, &mut child_blocks, budget)
+                })
+                .map(|row| records.push(row));
+            result.is_ok()
+        })?;
+        result?;
+    }
+    if child_blocks.is_some() {
+        load_children(reader, &mut records, &mut admission)?;
+    }
     let mut stage_owners = HashSet::new();
-    let mut result = Ok(());
+    let mut result: anyhow::Result<()> = Ok(());
     reader.records(
         vtr::RecordQuery {
             generator: Some(track.0),
@@ -57,7 +89,9 @@ pub(super) fn load_track(
             {
                 stage_owners.insert(TransactionRef(parent));
             }
-            result = transaction(reader, &record, None, None).map(|row| records.push(row));
+            result = admission
+                .decode_row(|budget| transaction(reader, &record, None, &mut child_blocks, budget))
+                .map(|row| records.push(row));
             result.is_ok()
         },
     )?;
@@ -71,6 +105,95 @@ pub(super) fn load_track(
         rows.shared_reservation
             .clone_from(&preview.shared_reservation);
     }
+    resolve_links(reader, rows, stage_owners, Extent::Complete, admission)
+}
+
+pub(super) fn load_record(
+    reader: &LocalReader,
+    track: TrackRef,
+    id: TransactionRef,
+    budget: Option<&crate::remote::memory::MemoryBudget>,
+) -> anyhow::Result<LoadedTrack> {
+    let mut admission = LoadBudget::new(budget, None)?;
+    let mut owner = reader.lookup(id.0)?.context("missing record")?;
+    if matches!(
+        owner.kind(),
+        vtr::RecordKind::EmbeddedEvent | vtr::RecordKind::EmbeddedStage
+    ) {
+        owner = reader
+            .lookup(owner.parent().context("missing owner ID")?)?
+            .context("missing owner")?;
+    }
+    anyhow::ensure!(
+        owner.generator() == Some(track.0) && owner.kind() == vtr::RecordKind::Transaction,
+        "transaction not found in generator"
+    );
+    let mut row =
+        admission.decode_row(|budget| transaction(reader, &owner, None, &mut None, budget))?;
+    if !owner.child_blocks().is_empty() {
+        load_children(reader, std::slice::from_mut(&mut row), &mut admission)?;
+    }
+    let rows = GeneratorRows::new(track, vec![row])?;
+    resolve_links(
+        reader,
+        rows,
+        HashSet::new(),
+        Extent::SingleRecord,
+        admission,
+    )
+}
+
+fn visit_relations(
+    reader: &Reader,
+    rows: &GeneratorRows,
+    extent: Extent,
+    mut visit: impl FnMut(u64, vtr::Relation) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let local = |id| rows.record_generator(TransactionRef(id)).is_some();
+    let mut ordinal = 0;
+    if extent == Extent::Complete {
+        let mut result = Ok(());
+        reader.scan_relations(|edge| {
+            if local(edge.source) || local(edge.destination) {
+                result = visit(ordinal, edge);
+            }
+            ordinal += 1;
+            result.is_ok()
+        })?;
+        return result;
+    }
+
+    let row = &rows.transactions()[0];
+    let endpoints = std::iter::once(row.id)
+        .chain(row.events.iter().map(|event| event.id))
+        .chain(row.stages.iter().map(|stage| stage.id));
+    for id in endpoints {
+        for incoming in [false, true] {
+            let mut result = Ok(());
+            reader.relations(id.0, incoming, |edge| {
+                // Outgoing queries already reported internal links. Equal
+                // parallel links must remain separate occurrences.
+                if incoming && local(edge.source) {
+                    return true;
+                }
+                result = visit(ordinal, edge);
+                ordinal += 1;
+                result.is_ok()
+            })?;
+            result?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_links(
+    reader: &LocalReader,
+    rows: GeneratorRows,
+    stage_owners: HashSet<TransactionRef>,
+    extent: Extent,
+    mut admission: LoadBudget,
+) -> anyhow::Result<LoadedTrack> {
+    let track = rows.generator();
     let mut external_sources = HashMap::new();
     let mut parent_labels = HashMap::new();
     let mut external = HashSet::new();
@@ -82,23 +205,18 @@ pub(super) fn load_track(
         }
     }
     let mut incident = Vec::new();
-    let mut ordinal = 0;
-    reader.scan_relations(|edge| {
-        let id = ordinal;
-        ordinal += 1;
-        if rows.record_generator(TransactionRef(edge.source)).is_some()
-            || rows
-                .record_generator(TransactionRef(edge.destination))
-                .is_some()
-        {
-            for endpoint in [edge.source, edge.destination] {
-                if rows.record_generator(TransactionRef(endpoint)).is_none() {
-                    external.insert(TransactionRef(endpoint));
-                }
+    visit_relations(reader, &rows, extent, |id, edge| {
+        let mut budget = admission.decoding();
+        reserve_attributes(reader, &edge.attributes, &mut budget)?;
+        let relation = relation(reader, edge);
+        budget.finish_relation(&relation)?;
+        for endpoint in [relation.from, relation.to] {
+            if rows.record_generator(endpoint).is_none() {
+                external.insert(endpoint);
             }
-            incident.push((id, relation(reader, edge)));
         }
-        true
+        incident.push((id, relation));
+        Ok(())
     })?;
     let external: Vec<_> = external.into_iter().collect();
     let mut embedded = HashMap::<_, Vec<_>>::new();
@@ -110,8 +228,12 @@ pub(super) fn load_track(
             if let Some(generator) = record.generator() {
                 external_sources.insert(id, TrackRef(generator));
                 if stage_owners.contains(&id)
-                    && let Some(label) =
-                        record_label(reader, record.attributes(), record.payload())?
+                    && let Some(label) = record_label(
+                        reader,
+                        record.attributes(),
+                        record.payload(),
+                        &mut admission.decoding(),
+                    )?
                 {
                     parent_labels.insert(id, label);
                 }
@@ -128,7 +250,12 @@ pub(super) fn load_track(
                 external_sources.insert(id, TrackRef(source));
             }
             if stage_owners.contains(&id)
-                && let Some(label) = record_label(reader, record.attributes(), record.payload())?
+                && let Some(label) = record_label(
+                    reader,
+                    record.attributes(),
+                    record.payload(),
+                    &mut admission.decoding(),
+                )?
             {
                 parent_labels.insert(id, label);
             }
@@ -163,7 +290,12 @@ pub(super) fn load_track(
             })
         })
         .collect();
-    let generator = LoadedGenerator::from_rows(rows, parents, edges, parent_labels)?;
+    let mut generator = LoadedGenerator::from_rows(rows, parents, edges, parent_labels, extent)?;
+    if admission.is_metered()
+        && let Some(r) = admission.finish(generator.resident_bytes())?
+    {
+        generator.set_reservation(r)?;
+    }
     Ok(LoadedTrack {
         track,
         generators: vec![Arc::new(generator)],
@@ -181,93 +313,6 @@ fn reference_summaries(
         result.is_ok()
     })?;
     result
-}
-
-pub(super) fn value(reader: &LocalReader, value: &Value) -> AttributeValue {
-    project_value(reader, &reader.values, value)
-}
-
-pub(super) fn project_value(
-    reader: &Reader,
-    shared: &[SharedValue],
-    value: &Value,
-) -> AttributeValue {
-    match value {
-        Value::Ref(id) => AttributeValue::Shared(shared[id.0 as usize].clone()),
-        Value::Null => AttributeValue::Null,
-        Value::Bool(x) => AttributeValue::Bool(*x),
-        Value::I8(x) => AttributeValue::I64(i64::from(*x)),
-        Value::I16(x) => AttributeValue::I64(i64::from(*x)),
-        Value::I32(x) => AttributeValue::I64(i64::from(*x)),
-        Value::I64(x) => AttributeValue::I64(*x),
-        Value::U8(x) => AttributeValue::U64(u64::from(*x)),
-        Value::U16(x) => AttributeValue::U64(u64::from(*x)),
-        Value::U32(x) => AttributeValue::U64(u64::from(*x)),
-        Value::U64(x) => AttributeValue::U64(*x),
-        Value::F32(x) => AttributeValue::F64(f64::from(*x)),
-        Value::F64(x) => AttributeValue::F64(*x),
-        Value::Str(x) => AttributeValue::Text(reader.string(*x).expect("validated string").into()),
-        Value::Text(x) => AttributeValue::Text(x.clone()),
-        Value::Bytes(x) => AttributeValue::Bytes(x.clone()),
-        Value::Bits { width, data } => AttributeValue::Logic {
-            width: *width,
-            states: 2,
-            data: data.clone(),
-        },
-        Value::Logic { width, data } => AttributeValue::Logic {
-            width: *width,
-            states: 4,
-            data: data.clone(),
-        },
-        Value::Logic9 { width, data } => AttributeValue::Logic {
-            width: *width,
-            states: 9,
-            data: data.clone(),
-        },
-        Value::Time(x) => AttributeValue::Time(*x),
-        Value::Enum { value, name } => AttributeValue::Enum {
-            value: i128::from(*value),
-            name: reader.string(*name).expect("enum label").into(),
-        },
-        Value::Pointer(x) => AttributeValue::Pointer(*x),
-        Value::Fixed { raw, scale } => AttributeValue::Fixed {
-            raw: *raw,
-            scale: *scale,
-        },
-        Value::UFixed { raw, scale } => AttributeValue::UFixed {
-            raw: *raw,
-            scale: *scale,
-        },
-        Value::List(values) => AttributeValue::List(
-            values
-                .iter()
-                .map(|item| project_value(reader, shared, item))
-                .collect(),
-        ),
-        Value::Map(values) => AttributeValue::Map(
-            values
-                .iter()
-                .map(|attr| {
-                    (
-                        reader.string(attr.key).expect("attribute name").into(),
-                        project_value(reader, shared, &attr.value),
-                    )
-                })
-                .collect(),
-        ),
-    }
-}
-
-pub(super) fn attributes(reader: &LocalReader, attrs: &[vtr::Attribute]) -> Attributes {
-    attrs
-        .iter()
-        .map(|attr| {
-            (
-                reader.string(attr.key).expect("attribute name").into(),
-                value(reader, &attr.value),
-            )
-        })
-        .collect()
 }
 
 pub(super) fn tracks(reader: &LocalReader) -> Vec<Track> {
@@ -298,183 +343,11 @@ pub(super) fn tracks(reader: &LocalReader) -> Vec<Track> {
         .collect()
 }
 
-fn spend(budget: &mut usize, bytes: usize) -> anyhow::Result<()> {
-    *budget = budget
-        .checked_sub(bytes)
-        .ok_or_else(|| anyhow::anyhow!("typed payload exceeds the viewer allocation limit"))?;
-    Ok(())
-}
-
-fn payload_value(
-    reader: &LocalReader,
-    payload: &vtr::PayloadView,
-    budget: &mut usize,
-) -> anyhow::Result<AttributeValue> {
-    let datatype = payload.schema().get(payload.datatype())?;
-    match &datatype.kind {
-        TypeKind::Struct(fields) => {
-            spend(
-                budget,
-                fields
-                    .len()
-                    .checked_mul(std::mem::size_of::<(String, AttributeValue)>())
-                    .context("payload size overflow")?,
-            )?;
-            let mut values = Vec::new();
-            values.try_reserve_exact(fields.len())?;
-            for (field, child) in fields.iter().zip(payload.children()?) {
-                spend(budget, field.name.len())?;
-                values.push((field.name.clone(), payload_value(reader, &child?, budget)?));
-            }
-            Ok(AttributeValue::Map(values))
-        }
-        TypeKind::Array { .. } | TypeKind::Sequence { .. } => {
-            let count = payload.len()?;
-            spend(
-                budget,
-                count
-                    .checked_mul(std::mem::size_of::<AttributeValue>())
-                    .context("payload size overflow")?,
-            )?;
-            let mut values = Vec::new();
-            values.try_reserve_exact(count)?;
-            for child in payload.children()? {
-                values.push(payload_value(reader, &child?, budget)?);
-            }
-            Ok(AttributeValue::List(values))
-        }
-        TypeKind::Enum { values, .. } => {
-            let scalar = payload.scalar()?;
-            let (number, bits) = match scalar {
-                Value::I8(x) => (i128::from(x), x as u64),
-                Value::I16(x) => (i128::from(x), x as u64),
-                Value::I32(x) => (i128::from(x), x as u64),
-                Value::I64(x) => (i128::from(x), x as u64),
-                Value::U8(x) => (i128::from(x), u64::from(x)),
-                Value::U16(x) => (i128::from(x), u64::from(x)),
-                Value::U32(x) => (i128::from(x), u64::from(x)),
-                Value::U64(x) => (i128::from(x), x),
-                _ => anyhow::bail!("enum has a noninteger base"),
-            };
-            let name = values
-                .iter()
-                .find(|entry| entry.value == bits)
-                .map_or("", |entry| entry.name.as_str());
-            spend(budget, name.len())?;
-            Ok(AttributeValue::Enum {
-                value: number,
-                name: name.into(),
-            })
-        }
-        TypeKind::Scalar(_) => {
-            spend(budget, payload.bytes().len())?;
-            Ok(value(reader, &payload.scalar()?))
-        }
-    }
-}
-
-use anyhow::Context as _;
-
-fn record_label(
-    reader: &LocalReader,
-    attrs: &[vtr::Attribute],
-    payload: vtr::PayloadView,
-) -> anyhow::Result<Option<String>> {
-    for attr in attrs {
-        if reader.string(attr.key)? == "vtr.label" {
-            match reader.resolve_value(&attr.value)? {
-                Value::Text(label) => return Ok(Some(label.clone())),
-                Value::Str(label) => return Ok(Some(reader.string(*label)?.to_owned())),
-                _ => {}
-            }
-        }
-    }
-    let TypeKind::Struct(fields) = &payload.schema().get(payload.datatype())?.kind else {
-        return Ok(None);
-    };
-    let Some(field) = fields.iter().find(|field| field.name == "vtr.label") else {
-        return Ok(None);
-    };
-    if !matches!(
-        payload.schema().get(field.datatype)?.kind,
-        TypeKind::Scalar(vtr::schema::Primitive::Text | vtr::schema::Primitive::Str)
-    ) {
-        return Ok(None);
-    }
-    match payload.field("vtr.label")?.scalar()? {
-        Value::Text(label) => Ok(Some(label)),
-        Value::Str(label) => Ok(Some(reader.string(label)?.to_owned())),
-        _ => unreachable!("label has a text schema"),
-    }
-}
-
-fn record_attributes(
-    reader: &LocalReader,
-    attributes: &[vtr::Attribute],
-    kind: Option<vtr::RecordKind>,
-    payload: vtr::PayloadView,
-) -> anyhow::Result<Vec<TransactionAttribute>> {
-    let mut budget = vtr::schema::DEFAULT_PAYLOAD_LIMIT;
-    let payload = payload_value(reader, &payload, &mut budget)?;
-    let fields = match &payload {
-        AttributeValue::Map(fields) => fields.len(),
-        AttributeValue::Null => 0,
-        _ => 1,
-    };
-    let mut attrs = Vec::with_capacity(attributes.len() + usize::from(kind.is_some()) + fields);
-    for attribute in attributes {
-        let key = reader.string(attribute.key)?;
-        let value = value(reader, &attribute.value);
-        attrs.push(TransactionAttribute {
-            key: if key == "vtr.label" && matches!(value.resolved(), AttributeValue::Text(_)) {
-                key.into()
-            } else {
-                format!("attributes.{key}")
-            },
-            value,
-        });
-    }
-    if let Some(kind) = kind {
-        attrs.push(TransactionAttribute {
-            key: "record.kind".into(),
-            value: AttributeValue::Text(
-                match kind {
-                    vtr::RecordKind::Transaction => "transaction",
-                    vtr::RecordKind::Clock => "clock",
-                    vtr::RecordKind::Event => "event",
-                    vtr::RecordKind::Stage => "stage",
-                    vtr::RecordKind::Log => "log",
-                    vtr::RecordKind::EmbeddedEvent => "embedded event",
-                    vtr::RecordKind::EmbeddedStage => "embedded stage",
-                }
-                .into(),
-            ),
-        });
-    }
-    match payload {
-        AttributeValue::Map(fields) => {
-            attrs.extend(fields.into_iter().map(|(key, value)| TransactionAttribute {
-                key: if key == "vtr.label" && matches!(value.resolved(), AttributeValue::Text(_)) {
-                    key
-                } else {
-                    format!("payload.{key}")
-                },
-                value,
-            }));
-        }
-        AttributeValue::Null => {}
-        value => attrs.push(TransactionAttribute {
-            key: "payload".into(),
-            value,
-        }),
-    }
-    Ok(attrs)
-}
-
 fn table_row(
     reader: &LocalReader,
     record: &vtr::RecordSummary,
     formatted_log: bool,
+    budget: &mut DecodeBudget,
 ) -> anyhow::Result<Transaction> {
     let payload = record.payload();
     let payload = if formatted_log {
@@ -482,7 +355,13 @@ fn table_row(
     } else {
         payload
     };
-    let attrs = record_attributes(reader, record.attributes(), Some(record.kind()), payload)?;
+    let attrs = record_attributes(
+        reader,
+        record.attributes(),
+        Some(record.kind()),
+        payload,
+        budget,
+    )?;
     Ok(Transaction {
         id: TransactionRef(record.id()),
         generator: TrackRef(record.generator().context("record has no source")?),
@@ -497,53 +376,36 @@ fn table_row(
     })
 }
 
-fn scan_blocks(
+pub(super) fn load_table(
     reader: &LocalReader,
     track: TrackRef,
-    scan: impl Fn(&[vtr::trace::TransactionBlock<'_>]) -> anyhow::Result<Vec<Transaction>> + Sync + Send,
-) -> anyhow::Result<Vec<Transaction>> {
-    let blocks: Vec<_> = reader.transaction_blocks(track.0).collect();
-    if blocks.len() <= 1 {
-        return scan(&blocks);
+    budget: Option<&crate::remote::memory::MemoryBudget>,
+) -> anyhow::Result<GeneratorRows> {
+    let mut admission = LoadBudget::new(budget, None)?;
+    let mut rows = Vec::new();
+    for block in reader.transaction_blocks(track.0) {
+        let mut result = Ok(());
+        block.summaries(|record| {
+            result = admission
+                .decode_row(|budget| table_row(reader, &record, false, budget))
+                .map(|row| rows.push(row));
+            result.is_ok()
+        })?;
+        result?;
     }
-    // Nearby owners often share child pages. Batch them for expand_many while
-    // bounding the temporary owner and expansion vectors on long recordings.
-    let batch = blocks
-        .len()
-        .div_ceil(rayon::current_num_threads() * 4)
-        .clamp(1, 64);
-    let chunks: Vec<_> = blocks
-        .par_chunks(batch)
-        .map(scan)
-        .collect::<anyhow::Result<_>>()?;
-    let mut rows = Vec::with_capacity(chunks.iter().map(Vec::len).sum());
-    for chunk in chunks {
-        rows.extend(chunk);
+    let mut rows = GeneratorRows::new(track, rows)?;
+    if budget.is_some() {
+        rows.reserve_table(admission)?;
     }
     Ok(rows)
-}
-
-pub(super) fn load_table(reader: &LocalReader, track: TrackRef) -> anyhow::Result<GeneratorRows> {
-    let rows = scan_blocks(reader, track, |blocks| {
-        let mut rows = Vec::new();
-        for block in blocks {
-            let mut result = Ok(());
-            block.summaries(|record| {
-                result = table_row(reader, &record, false).map(|row| rows.push(row));
-                result.is_ok()
-            })?;
-            result?;
-        }
-        Ok(rows)
-    })?;
-    GeneratorRows::new(track, rows)
 }
 
 fn transaction(
     reader: &LocalReader,
     record: &vtr::Record,
-    activity: Option<vtr::trace::Expansion>,
     preview: Option<&GeneratorRows>,
+    child_blocks: &mut Option<HashSet<u64>>,
+    budget: &mut DecodeBudget,
 ) -> anyhow::Result<Transaction> {
     let formatted_log = record.kind() == vtr::RecordKind::Log
         && vtr::logging::metadata(reader, record.datatype())?.is_some();
@@ -552,7 +414,7 @@ fn transaction(
             .transaction(TransactionRef(record.id()))
             .context("transaction missing from table")?
             .clone(),
-        None => table_row(reader, &record.clone().into(), formatted_log)?,
+        None => table_row(reader, &record.clone().into(), formatted_log, budget)?,
     };
     if formatted_log {
         let attrs = transaction.attributes_mut();
@@ -577,93 +439,143 @@ fn transaction(
             value: message,
         });
     }
-    transaction.events = record
-        .events()
-        .iter()
-        .map(|event| TransactionEvent {
+    embedded_activity(reader, record, &mut transaction, budget)?;
+    if record.child_blocks().is_empty() {
+        sort_activity(&mut transaction);
+    } else {
+        let available = child_blocks.get_or_insert_with(|| {
+            reader
+                .sections()
+                .iter()
+                .map(|section| section.block_number)
+                .collect()
+        });
+        let missing: Vec<_> = record
+            .child_blocks()
+            .iter()
+            .filter(|number| !available.contains(number))
+            .copied()
+            .map(AttributeValue::U64)
+            .collect();
+        if !missing.is_empty() {
+            transaction.attributes_mut().push(TransactionAttribute {
+                key: "record.missing_child_blocks".into(),
+                value: AttributeValue::List(missing),
+            });
+        }
+    }
+    Ok(transaction)
+}
+
+// VTR stores only an ID per occurrence. Preserve that sharing for heap
+// strings so one large name cannot multiply by the number of stages.
+fn embedded_activity(
+    reader: &LocalReader,
+    record: &vtr::Record,
+    transaction: &mut Transaction,
+    budget: &mut DecodeBudget,
+) -> anyhow::Result<()> {
+    const INLINE_BYTES: usize = 23; // SmolStr::new_inline capacity
+    budget.reserve(
+        record.events().len() * size_of::<TransactionEvent>()
+            + record.stages().len() * size_of::<TransactionStage>(),
+    )?;
+    let mut names = HashMap::<u32, SmolStr>::new();
+    let mut name = |id, budget: &mut DecodeBudget<'_>| -> anyhow::Result<SmolStr> {
+        let text = reader.string(id)?;
+        if text.len() <= INLINE_BYTES {
+            return Ok(SmolStr::new_inline(text));
+        }
+        if let Some(name) = names.get(&id) {
+            return Ok(name.clone());
+        }
+        budget.reserve(text.len() + 2 * size_of::<usize>() + 2 * size_of::<(u32, SmolStr)>())?;
+        let name = SmolStr::new(text);
+        names.insert(id, name.clone());
+        Ok(name)
+    };
+    transaction.events = Vec::with_capacity(record.events().len());
+    for event in record.events() {
+        reserve_attributes(reader, &event.attributes, budget)?;
+        transaction.events.push(TransactionEvent {
             id: TransactionRef(event.id),
             generator: None,
             time: event.time,
-            name: reader.string(event.name).expect("event name").into(),
+            name: name(event.name, budget)?,
             attributes: attributes(reader, &event.attributes),
-        })
-        .collect();
-    transaction.stages = record
-        .stages()
-        .iter()
-        .map(|stage| TransactionStage {
+        });
+    }
+    transaction.stages = Vec::with_capacity(record.stages().len());
+    for stage in record.stages() {
+        reserve_attributes(reader, &stage.attributes, budget)?;
+        let lane = name(stage.lane, budget)?;
+        transaction.stages.push(TransactionStage {
             id: TransactionRef(stage.id),
             generator: None,
-            name: reader.string(stage.name).expect("stage name").into(),
-            lane: match reader.string(stage.lane).expect("stage lane") {
-                "" => DEFAULT_LANE,
-                lane => lane,
-            }
-            .into(),
+            name: name(stage.name, budget)?,
+            lane: if lane.is_empty() {
+                DEFAULT_LANE.into()
+            } else {
+                lane
+            },
             begin: stage.begin,
             end: stage.end,
             attributes: attributes(reader, &stage.attributes),
-        })
-        .collect();
-    if let Some(activity) = activity {
-        if !activity.missing_blocks.is_empty() {
-            transaction.attributes_mut().push(TransactionAttribute {
-                key: "record.missing_child_blocks".into(),
-                value: AttributeValue::List(
-                    activity
-                        .missing_blocks
-                        .into_iter()
-                        .map(AttributeValue::U64)
-                        .collect(),
-                ),
-            });
-        }
-        let events = activity
-            .located
-            .iter()
-            .filter(|child| child.kind() == vtr::RecordKind::Event)
-            .count();
-        transaction.events.reserve_exact(events);
-        transaction
-            .stages
-            .reserve_exact(activity.located.len() - events);
-        for located in activity.located {
-            let generator = TrackRef(located.generator().context("child has no source")?);
-            let node = reader.node(vtr::NodeId(generator.0))?;
-            let name = reader.string(node.name)?.into();
-            let attributes =
-                record_attributes(reader, located.attributes(), None, located.payload())?
-                    .into_iter()
-                    .map(|attr| (attr.key, attr.value))
-                    .collect();
-            match located.kind() {
-                vtr::RecordKind::Event => transaction.events.push(TransactionEvent {
-                    id: TransactionRef(located.id()),
-                    generator: Some(generator),
-                    time: located.begin(),
-                    name,
-                    attributes,
-                }),
-                vtr::RecordKind::Stage => transaction.stages.push(TransactionStage {
-                    id: TransactionRef(located.id()),
-                    generator: Some(generator),
-                    name,
-                    lane: DEFAULT_LANE.into(),
-                    begin: located.begin(),
-                    end: Some(located.end()),
-                    attributes,
-                }),
-                _ => anyhow::bail!("unexpected located child kind"),
-            }
-        }
+        });
     }
+    Ok(())
+}
+
+fn add_child(
+    reader: &LocalReader,
+    transaction: &mut Transaction,
+    located: &vtr::Record,
+    admission: &mut LoadBudget,
+) -> anyhow::Result<()> {
+    let generator = TrackRef(located.generator().context("child has no source")?);
+    let node = reader.node(vtr::NodeId(generator.0))?;
+    let name = reader.string(node.name)?;
+    let mut budget = admission.decoding();
+    let attributes: Attributes = record_attributes(
+        reader,
+        located.attributes(),
+        None,
+        located.payload(),
+        &mut budget,
+    )?
+    .into_iter()
+    .map(|attr| (attr.key, attr.value))
+    .collect();
+    budget.finish_child(name, &attributes)?;
+    match located.kind() {
+        vtr::RecordKind::Event => transaction.events.push(TransactionEvent {
+            id: TransactionRef(located.id()),
+            generator: Some(generator),
+            time: located.begin(),
+            name: name.into(),
+            attributes,
+        }),
+        vtr::RecordKind::Stage => transaction.stages.push(TransactionStage {
+            id: TransactionRef(located.id()),
+            generator: Some(generator),
+            name: name.into(),
+            lane: DEFAULT_LANE.into(),
+            begin: located.begin(),
+            end: Some(located.end()),
+            attributes,
+        }),
+        _ => anyhow::bail!("unexpected located child kind"),
+    }
+    Ok(())
+}
+
+fn sort_activity(transaction: &mut Transaction) {
     transaction
         .events
         .sort_unstable_by_key(|event| (event.time, event.id.0));
     transaction
         .stages
         .sort_unstable_by_key(|stage| (stage.begin, stage.id.0));
-    Ok(transaction)
 }
 
 fn relation(reader: &LocalReader, edge: vtr::Relation) -> Relation {
