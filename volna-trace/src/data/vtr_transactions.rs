@@ -4,6 +4,7 @@ use super::loaded_tracks::{
     DecodeBudget, Extent, GeneratorRows, LoadBudget, LoadedGenerator, LoadedRelation, LoadedTrack,
     TransactionLocation,
 };
+use super::transactions::attributes::AttributeEncoder;
 use super::transactions::{
     AttributeValue, Attributes, DEFAULT_LANE, Relation, Track, TrackRef, Transaction,
     TransactionAttribute, TransactionEvent, TransactionRef, TransactionStage,
@@ -380,19 +381,33 @@ pub(super) fn load_table(
     reader: &LocalReader,
     track: TrackRef,
     budget: Option<&crate::remote::memory::MemoryBudget>,
+    compact: bool,
 ) -> anyhow::Result<GeneratorRows> {
     let mut admission = LoadBudget::new(budget, None)?;
     let mut rows = Vec::new();
+    let mut encoder = compact.then(AttributeEncoder::default);
     for block in reader.transaction_blocks(track.0) {
         let mut result = Ok(());
         block.summaries(|record| {
-            result = admission
-                .decode_row(|budget| table_row(reader, &record, false, budget))
-                .map(|row| rows.push(row));
+            let mut decode = admission.decoding();
+            result = table_row(reader, &record, false, &mut decode).and_then(|mut row| {
+                let count = row.attributes.len();
+                if let Some(added) = encoder.as_mut().and_then(|e| e.encode(&mut rows, &mut row)) {
+                    decode.finish_indexed_row(count, added)?;
+                } else {
+                    decode.finish_row(&row)?;
+                }
+                rows.push(row);
+                Ok(())
+            });
             result.is_ok()
         })?;
         result?;
     }
+    if let Some(mut encoder) = encoder {
+        encoder.flush(&mut rows);
+    }
+    rows.shrink_to_fit();
     let mut rows = GeneratorRows::new(track, rows)?;
     if budget.is_some() {
         rows.reserve_table(admission)?;
@@ -424,11 +439,12 @@ fn transaction(
             key: "log.datatype".into(),
             value: AttributeValue::U64(u64::from(datatype)),
         });
-        attrs.extend(
-            attributes(reader, &declaration.attributes)
-                .into_iter()
-                .map(|(key, value)| TransactionAttribute { key, value }),
-        );
+        attrs.extend(attributes(reader, &declaration.attributes).into_iter().map(
+            |(key, value)| TransactionAttribute {
+                key: key.into(),
+                value,
+            },
+        ));
         let bytes = vtr::logging::format_log_bytes(reader, record)?;
         let message = match String::from_utf8(bytes) {
             Ok(text) => AttributeValue::Text(text),
@@ -544,7 +560,7 @@ fn add_child(
         &mut budget,
     )?
     .into_iter()
-    .map(|attr| (attr.key, attr.value))
+    .map(|attr| (attr.key.into(), attr.value))
     .collect();
     budget.finish_child(name, &attributes)?;
     match located.kind() {

@@ -4,9 +4,10 @@ use crate::remote::memory::{MemoryBudget, Reservation, check_object};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::transactions::attributes::{Page, Storage};
 use super::transactions::{
     AttributeSummary, AttributeType, AttributeValue, Relation, SharedValue, TrackRef, Transaction,
-    TransactionRef,
+    TransactionAttribute, TransactionRef,
 };
 
 struct Coverage {
@@ -196,7 +197,19 @@ impl DecodeBudget<'_> {
         )
     }
 
-    fn finish_row(self, row: &Transaction) -> anyhow::Result<()> {
+    pub(super) fn finish_indexed_row(
+        self,
+        count: usize,
+        added: &[TransactionAttribute],
+    ) -> anyhow::Result<()> {
+        let storage = size_of::<Transaction>()
+            + size_of::<(TransactionRef, usize, TrackRef)>()
+            + count * size_of::<u16>()
+            + size_of_val(added);
+        self.settle(storage as u64 + AttributeMemory::default().field_heap(added))
+    }
+
+    pub(super) fn finish_row(self, row: &Transaction) -> anyhow::Result<()> {
         if !self.load.is_metered() {
             return Ok(());
         }
@@ -272,12 +285,13 @@ impl GeneratorRows {
             .map(|rows| {
                 let mut local = AttributeMemory::default();
                 let bytes = Self::row_bytes(rows, &mut local, true);
-                (bytes, local.roots)
+                (bytes, local.roots, local.pages)
             })
             .collect();
         parts
             .into_iter()
-            .fold(self.index_bytes(), |total, (bytes, roots)| {
+            .fold(self.index_bytes(), |total, (bytes, roots, pages)| {
+                memory.pages.extend(pages);
                 for root in roots {
                     memory.share(root);
                 }
@@ -301,7 +315,13 @@ impl GeneratorRows {
             };
             bytes
                 .saturating_add(if owners {
-                    transaction_attributes_bytes(&tx.attributes, memory)
+                    match &tx.attributes.0 {
+                        Storage::Owned(fields) => transaction_attributes_bytes(fields, memory),
+                        Storage::Indexed { page, .. } => {
+                            memory.page(page);
+                            0
+                        }
+                    }
                 } else {
                     0
                 })
@@ -879,11 +899,7 @@ fn transaction_attributes_bytes<'a>(
         .saturating_add(
             (std::mem::size_of_val(attributes) + 2 * std::mem::size_of::<usize>()) as u64,
         );
-    attributes.iter().fold(fixed, |bytes, attribute| {
-        bytes
-            .saturating_add(attribute.key.capacity() as u64)
-            .saturating_add(memory.value(&attribute.value))
-    })
+    fixed.saturating_add(memory.field_heap(attributes))
 }
 
 fn attributes_bytes<'a>(
@@ -901,6 +917,7 @@ fn attributes_bytes<'a>(
 
 #[derive(Default)]
 struct AttributeMemory<'a> {
+    pages: HashMap<usize, &'a Page>,
     shared: HashSet<*const AttributeValue>,
     roots: Vec<&'a SharedValue>,
     pending: Vec<&'a AttributeValue>,
@@ -913,8 +930,27 @@ impl<'a> AttributeMemory<'a> {
         }
     }
 
+    fn field_heap(&mut self, fields: &'a [TransactionAttribute]) -> u64 {
+        fields.iter().fold(0, |bytes, field| {
+            bytes
+                .saturating_add(field.key_bytes())
+                .saturating_add(self.value(&field.value))
+        })
+    }
+
+    fn page(&mut self, page: &'a Page) {
+        self.pages.insert(std::ptr::from_ref(page) as usize, page);
+    }
+
     fn shared_bytes(mut self) -> u64 {
         let mut bytes = 0u64;
+        for page in std::mem::take(&mut self.pages).into_values() {
+            bytes += (size_of::<Page>()
+                + 2 * size_of::<usize>()
+                + size_of_val(&*page.indices)
+                + size_of_val(&*page.fields)) as u64;
+            bytes += self.field_heap(&page.fields);
+        }
         while let Some(value) = self.roots.pop() {
             bytes = bytes
                 .saturating_add(

@@ -266,7 +266,7 @@ impl App {
             panel.kind.forget_trace(doc, trace, None);
         }
         for track in self.lane_tracks.1.iter().filter(|t| t.trace == trace) {
-            self.doc.release_track(*track);
+            self.doc.release_timeline(*track);
         }
         self.lane_tracks.1.retain(|t| t.trace != trace);
         let slot = self.doc.remove_trace(trace)?;

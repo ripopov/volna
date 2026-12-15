@@ -189,7 +189,7 @@ fn attribute_keys_and_enums_are_admitted_before_projection() {
     ] {
         let mut tx = record();
         tx.attributes_mut().push(TransactionAttribute {
-            key: "k".repeat(140_000),
+            key: "k".repeat(140_000).into(),
             value,
         });
         let (_, peak) = project(tx, "generator".into(), 20);

@@ -13,7 +13,7 @@ use volna_trace::session::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransactionProjection {
-    Pipeline,
+    Timeline,
     Record(TransactionRef),
 }
 
@@ -171,7 +171,7 @@ impl LoadRequest {
                 sources
                     .into_iter()
                     .map(|source| ProjectionResult {
-                        projection: TransactionProjection::Pipeline,
+                        projection: TransactionProjection::Timeline,
                         track: Traced::new(trace, source.track),
                         request_id: source.request_id,
                         result: Err(anyhow::anyhow!("{error:#}")),
@@ -353,7 +353,7 @@ impl LoadRequest {
                         .zip(results)
                         .map(|(source, data)| ProjectionResult {
                             track: Traced::new(trace, source.track),
-                            projection: TransactionProjection::Pipeline,
+                            projection: TransactionProjection::Timeline,
                             request_id: source.request_id,
                             result: data.and_then(|data| {
                                 source.check_active()?;

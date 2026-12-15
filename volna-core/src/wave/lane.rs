@@ -131,7 +131,7 @@ impl TxLane {
         let Some(track) = self.track() else {
             return LaneData::Unresolved;
         };
-        match doc.track(track) {
+        match doc.timeline_track(track) {
             Some(TrackLoadState::Ready(loaded)) => loaded
                 .generators
                 .first()

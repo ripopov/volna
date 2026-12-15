@@ -187,7 +187,7 @@ async fn transaction(r: &Reader, values: &Values) -> anyhow::Result<Transaction>
         attributes: r
             .vector(13, || async {
                 Ok(TransactionAttribute {
-                    key: r.string().await?,
+                    key: r.string().await?.into(),
                     value: attribute(r, values, 0).await?,
                 })
             })
@@ -245,7 +245,7 @@ mod tests {
                 parent: (id > 0).then_some(TransactionRef(0)),
                 attributes: (0..3)
                     .map(|index| TransactionAttribute {
-                        key: format!("attribute{index}"),
+                        key: format!("attribute{index}").into(),
                         value: AttributeValue::F64(f64::NAN),
                     })
                     .collect::<Vec<_>>()

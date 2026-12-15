@@ -183,7 +183,7 @@ impl Panel {
             PanelKind::Waves(waves) => {
                 waves.last_layout().waves.height() > 0.0
                     && doc
-                        .resident_generator(selected.track)
+                        .index_generator(selected.track)
                         .is_some_and(|generator| generator.transaction(selected.id).is_some())
                     && waves.items().iter().any(|entry| {
                         entry
@@ -241,12 +241,11 @@ impl Panel {
                 }
                 if selected.origin != self.id
                     && let Some((begin, end)) =
-                        doc.resident_generator(selected.track)
-                            .and_then(|generator| {
-                                generator
-                                    .transaction(selected.id)
-                                    .map(|tx| (tx.begin, tx.end))
-                            })
+                        doc.index_generator(selected.track).and_then(|generator| {
+                            generator
+                                .transaction(selected.id)
+                                .map(|tx| (tx.begin, tx.end))
+                        })
                 {
                     waves.nav.reveal_record(doc, begin, end, now);
                 }

@@ -1,6 +1,8 @@
 //! Raw transaction records and catalog.
 
+pub(super) mod attributes;
 pub mod comparison;
+pub use attributes::TransactionAttributes;
 mod shared;
 pub use shared::SharedValue;
 
@@ -221,8 +223,18 @@ pub struct Track {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TransactionAttribute {
-    pub key: String,
+    pub key: smol_str::SmolStr,
     pub value: AttributeValue,
+}
+
+impl TransactionAttribute {
+    pub(super) fn key_bytes(&self) -> u64 {
+        if self.key.is_heap_allocated() {
+            (self.key.len() + 2 * size_of::<usize>()) as u64
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -258,14 +270,14 @@ pub struct Transaction {
     #[serde(with = "kind_code")]
     pub kind: SpanKind,
     pub parent: Option<TransactionRef>,
-    pub attributes: std::sync::Arc<Vec<TransactionAttribute>>,
+    pub attributes: TransactionAttributes,
     pub events: Vec<TransactionEvent>,
     pub stages: Vec<TransactionStage>,
 }
 
 impl Transaction {
     pub fn attributes_mut(&mut self) -> &mut Vec<TransactionAttribute> {
-        std::sync::Arc::make_mut(&mut self.attributes)
+        self.attributes.make_mut()
     }
 }
 

@@ -245,20 +245,33 @@ fn long_recording() -> (App, Traced<TrackRef>) {
     (app, track)
 }
 
-fn add_oversized_wave_lane(app: &mut App, track: Traced<TrackRef>) {
+fn add_instruction_lane(app: &mut App, track: Traced<TrackRef>) {
     app.handle(Command::AddToWaves(vec![a(Member::Generator(0))]));
     complete_pending(app);
-    assert!(matches!(
-        app.doc.track(track),
-        Some(volna_core::document::TrackLoadState::Failed(message))
-            if message.contains("object size limit")
-    ));
+    let panel = app.panels.waves_for_track(track).unwrap();
+    let lane = app
+        .panels
+        .waves(panel)
+        .unwrap()
+        .items()
+        .iter()
+        .find_map(|entry| entry.lane())
+        .unwrap();
+    let generator = lane.generator(&app.doc).expect("instruction lane loaded");
+    assert_eq!(generator.transactions().len(), 100);
+    let Some(volna_core::analysis::AnalysisLoad::Ready(index)) = app.doc.transaction_index(track)
+    else {
+        panic!("missing waveform navigation")
+    };
+    assert_eq!(index.next_boundary(709), Some(710));
+    assert_eq!(index.active_count(712), 1);
+    assert_eq!(index.active_count(716), 0);
 }
 
 #[test]
-fn opening_a_pipeline_after_a_wave_lane_failure_shows_the_instruction_rows() {
+fn opening_a_pipeline_from_a_large_wave_lane_preserves_instruction_stages() {
     let (mut app, track) = long_recording();
-    add_oversized_wave_lane(&mut app, track);
+    add_instruction_lane(&mut app, track);
     app.handle(Command::OpenPipeline { track });
     let pipeline = app.panels.focused_id();
     complete_pending(&mut app);
@@ -275,7 +288,7 @@ fn opening_a_pipeline_after_a_wave_lane_failure_shows_the_instruction_rows() {
 }
 
 #[test]
-fn cursor_and_inspector_keep_working_when_a_wave_lane_exceeds_the_object_limit() {
+fn cursor_and_inspector_keep_working_after_adding_a_large_wave_lane() {
     let (mut app, track) = long_recording();
     app.handle(Command::OpenPipeline { track });
     let pipeline = app.panels.focused_id();
@@ -310,7 +323,7 @@ fn cursor_and_inspector_keep_working_when_a_wave_lane_exceeds_the_object_limit()
         .ready()
         .expect("instruction at cursor");
     assert_eq!(records.page(0..1)[0].begin, 710);
-    add_oversized_wave_lane(&mut app, track);
+    add_instruction_lane(&mut app, track);
     select(&mut app, 72);
     assert_eq!(
         app.cursor_records_panel().ready().unwrap().page(0..1)[0].begin,
@@ -789,5 +802,70 @@ fn a_large_source_exceeding_its_object_limit_does_not_block_another_pipeline() {
     complete_pending(&mut app);
     for panel in [ready, blocked] {
         assert_eq!(app.panels.pipeline(panel).unwrap().row_count(&app.doc), 100);
+    }
+}
+
+#[test]
+fn repeated_instruction_fields_fit_without_losing_distinct_values() {
+    let file = tempfile::Builder::new().suffix(".vtr").tempfile().unwrap();
+    let mut writer = Writer::create(file.path()).unwrap();
+    let work = writer
+        .transactions::<u64>(SourceOptions::new("work", None), "WORK")
+        .unwrap();
+    let label = writer.intern("vtr.label").unwrap();
+    let add = writer.intern("add").unwrap();
+    let sub = writer.intern("sub").unwrap();
+    for i in 0..30_000 {
+        let tx = writer.begin_at(work, i, &(i + 123), None).unwrap();
+        writer
+            .attribute(
+                tx.owner(),
+                label,
+                vtr::Value::Str(if i % 2 == 0 { add } else { sub }),
+            )
+            .unwrap();
+        writer.end_at(tx, i + 1, Status::Ok).unwrap();
+        if i % 300 == 299 {
+            writer.flush().unwrap();
+        }
+    }
+    writer.close().unwrap();
+    let mut app = App::new();
+    app.set_session(OpenSpec::Path(file.path().into()).open().unwrap());
+    complete_pending(&mut app);
+    app.doc
+        .session(volna_core::trace::TraceId::A)
+        .unwrap()
+        .memory_budget()
+        .unwrap()
+        .set_object_limit(9 << 20);
+    app.handle(Command::OpenTable {
+        selected: vec![a(Member::Generator(0))],
+        clicked: None,
+    });
+    complete_pending(&mut app);
+    let panel = app.panels.focused_id();
+    let payload = volna_core::table::columns::TransactionColumn::Attribute("payload".into());
+    app.handle(Command::Table(
+        panel,
+        TableCommand::ShowTransactionColumn(payload.clone()),
+    ));
+    let model = app.panels.get(panel).unwrap().kind.table().unwrap();
+    assert!(
+        matches!(model.state, TableState::Ready),
+        "{:?}",
+        model.state
+    );
+    assert_eq!(model.len(), 30_000);
+    let column = (0..model.columns.len())
+        .find(|&index| model.transaction_column(index) == Some(&payload))
+        .unwrap();
+    for (i, label, value) in [
+        (0, "add", "0x7b"),
+        (23_001, "sub", "0x5a54"),
+        (29_999, "sub", "0x75aa"),
+    ] {
+        assert_eq!(model.cell_text(i, 0, 40).as_deref(), Some(label));
+        assert_eq!(model.cell_text(i, column, 40).as_deref(), Some(value));
     }
 }

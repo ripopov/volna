@@ -1,4 +1,4 @@
-//! Pipeline geometry and individual inspector records share the lifetime of their readers.
+//! Transaction timelines and individual inspector records share the lifetime of their readers.
 
 use anyhow::Context as _;
 use volna_trace::session::ProjectionRequest;
@@ -36,8 +36,8 @@ impl ProjectionLoad {
 }
 
 impl Document {
-    pub(crate) fn retain_pipeline(&mut self, track: Traced<TrackRef>) -> anyhow::Result<()> {
-        self.retain_projection(track, TransactionProjection::Pipeline)
+    pub(crate) fn retain_timeline(&mut self, track: Traced<TrackRef>) -> anyhow::Result<()> {
+        self.retain_projection(track, TransactionProjection::Timeline)
     }
 
     pub(crate) fn retain_record(
@@ -71,7 +71,7 @@ impl Document {
                 .context("cannot load transaction projection")?;
             // A standalone inspector also needs the original ordinal and stage palette.
             if matches!(projection, TransactionProjection::Record(_))
-                && let Err(error) = self.retain_pipeline(track)
+                && let Err(error) = self.retain_timeline(track)
             {
                 self.cancel_projection(load.request_id);
                 return Err(error);
@@ -118,7 +118,7 @@ impl Document {
                 loader,
                 scale,
             }),
-            TransactionProjection::Pipeline => {
+            TransactionProjection::Timeline => {
                 for request in &mut self.requests {
                     if let LoadRequest::PipelineSources {
                         trace,
@@ -202,8 +202,8 @@ impl Document {
         true
     }
 
-    pub(crate) fn retry_pipeline(&mut self, track: Traced<TrackRef>) -> bool {
-        self.retry_projection(track, TransactionProjection::Pipeline)
+    pub(crate) fn retry_timeline(&mut self, track: Traced<TrackRef>) -> bool {
+        self.retry_projection(track, TransactionProjection::Timeline)
     }
 
     pub(crate) fn retry_record(&mut self, track: Traced<TrackRef>, id: TransactionRef) -> bool {
@@ -224,8 +224,8 @@ impl Document {
         }
     }
 
-    pub(crate) fn release_pipeline(&mut self, track: Traced<TrackRef>) {
-        self.release_projection(track, TransactionProjection::Pipeline);
+    pub(crate) fn release_timeline(&mut self, track: Traced<TrackRef>) {
+        self.release_projection(track, TransactionProjection::Timeline);
     }
 
     pub(crate) fn release_record(&mut self, track: Traced<TrackRef>, id: TransactionRef) {
@@ -247,26 +247,22 @@ impl Document {
             ProjectionSource::Local(load) => {
                 self.cancel_projection(load.request_id);
                 if matches!(projection, TransactionProjection::Record(_)) {
-                    self.release_pipeline(track);
+                    self.release_timeline(track);
                 }
             }
         }
     }
 
-    pub(crate) fn pipeline_track(&self, track: Traced<TrackRef>) -> Option<&TrackLoadState> {
-        self.local_projection(track, TransactionProjection::Pipeline)
+    pub(crate) fn timeline_track(&self, track: Traced<TrackRef>) -> Option<&TrackLoadState> {
+        self.local_projection(track, TransactionProjection::Timeline)
             .map(|l| &l.state)
             .or_else(|| self.track(track))
     }
 
     pub(crate) fn index_generator(&self, track: Traced<TrackRef>) -> Option<Arc<LoadedGenerator>> {
-        self.resident_generator(track)
-            .or_else(|| self.projected_generator(track).cloned())
-    }
-
-    pub(crate) fn has_pipeline_projection(&self, track: Traced<TrackRef>) -> bool {
-        self.local_projection(track, TransactionProjection::Pipeline)
-            .is_some()
+        self.projected_generator(track)
+            .cloned()
+            .or_else(|| self.resident_generator(track))
     }
 
     pub(crate) fn projected_generator(
@@ -274,7 +270,7 @@ impl Document {
         track: Traced<TrackRef>,
     ) -> Option<&Arc<LoadedGenerator>> {
         let TrackLoadState::Ready(loaded) = &self
-            .local_projection(track, TransactionProjection::Pipeline)?
+            .local_projection(track, TransactionProjection::Timeline)?
             .state
         else {
             return None;
@@ -291,7 +287,7 @@ impl Document {
             return self.track(track);
         };
         if let Some(state @ (TrackLoadState::Loading | TrackLoadState::Failed(_))) =
-            self.pipeline_track(track)
+            self.timeline_track(track)
         {
             return Some(state);
         }

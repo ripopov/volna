@@ -91,8 +91,12 @@ impl TransactionLoader {
     }
 
     pub fn load(self) -> anyhow::Result<TablePreview> {
-        let rows =
-            super::vtr_transactions::load_table(&self.reader, self.track, self.budget.as_ref())?;
+        let rows = super::vtr_transactions::load_table(
+            &self.reader,
+            self.track,
+            self.budget.as_ref(),
+            self.prefers_projection(),
+        )?;
         Ok(TablePreview {
             reader: self.reader,
             rows: Arc::new(rows),

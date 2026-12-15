@@ -3702,14 +3702,14 @@ impl WaveModel {
         }
         let PendingReveal { track, id, .. } = request;
         if matches!(
-            doc.track(track),
+            doc.timeline_track(track),
             Some(crate::document::TrackLoadState::Loading)
         ) {
             self.pending_reveal = Some(request);
             return;
         }
         if self.reveal_transaction(doc, track, id)
-            && let Some(generator) = doc.resident_generator(track)
+            && let Some(generator) = doc.index_generator(track)
             && let Some(tx) = generator.transaction(id)
         {
             self.nav.reveal_record(doc, tx.begin, tx.end, now);
@@ -3729,7 +3729,7 @@ impl WaveModel {
         else {
             return false;
         };
-        let Some(generator) = doc.resident_generator(track) else {
+        let Some(generator) = doc.index_generator(track) else {
             return false;
         };
         let Some(ordinal) = generator.transaction_ordinal(id) else {
@@ -4193,7 +4193,7 @@ impl WaveModel {
                         }
                         let hit = self.lane_pick(doc, r, p);
                         if let Some((track, id, _)) = hit
-                            && let Some(generator) = doc.resident_generator(track)
+                            && let Some(generator) = doc.index_generator(track)
                             && let Some(record) = generator.transaction(id)
                         {
                             t = if record.begin == record.end {

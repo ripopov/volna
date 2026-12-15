@@ -151,7 +151,7 @@ impl Members {
         if let Some(tx) = selected.and_then(|i| g.transactions().get(i)) {
             for attr in tx.attributes.iter() {
                 if matches!(attr.value.resolved(), AttributeValue::Map(_)) {
-                    paths.collect(&mut vec![attr.key.clone()], &attr.value);
+                    paths.collect(&mut vec![attr.key.to_string()], &attr.value);
                 }
             }
         }

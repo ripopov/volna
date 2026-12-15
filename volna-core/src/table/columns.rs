@@ -4,6 +4,7 @@ use crate::clock::{ClockTimeline, CycleReadout};
 use volna_trace::data::loaded_tracks::GeneratorRows;
 use volna_trace::data::transactions::{
     AttributeSummary, AttributeType, AttributeValue, Transaction, TransactionAttribute,
+    TransactionAttributes,
 };
 
 #[derive(Clone, Copy)]
@@ -13,7 +14,7 @@ pub(super) enum CellValue<'a> {
     Time(u64),
     Text(&'a str),
     Attribute(&'a AttributeValue),
-    Attributes(&'a [TransactionAttribute]),
+    Attributes(&'a TransactionAttributes),
 }
 
 impl CellValue<'_> {
@@ -28,7 +29,7 @@ impl CellValue<'_> {
 }
 
 pub(super) fn attributes(
-    items: &[TransactionAttribute],
+    items: &TransactionAttributes,
 ) -> impl Iterator<Item = &TransactionAttribute> + Clone {
     items.iter().filter(|a| a.key != "vtr.label")
 }

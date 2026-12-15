@@ -2133,7 +2133,7 @@ impl App {
         };
         let Some(source) = self.doc.index_generator(track) else {
             if matches!(
-                self.doc.pipeline_track(track),
+                self.doc.timeline_track(track),
                 Some(crate::document::TrackLoadState::Failed(_))
             ) {
                 return CursorRecordsState::Unavailable;
@@ -2203,7 +2203,7 @@ impl App {
                 if let Some(track) = entry.lane().and_then(crate::wave::lane::TxLane::track)
                     && let Some(source) = self
                         .doc
-                        .resident_generator(track)
+                        .index_generator(track)
                         .filter(|source| source.points().is_none())
                 {
                     wanted.insert(track, source);
@@ -3117,7 +3117,6 @@ impl App {
             .collect();
         if self.panels.cursor_records_visible()
             && let Some((track, _, _)) = self.cursor_panel_context()
-            && !self.doc.has_pipeline_projection(track)
         {
             wanted.insert(track);
         }
@@ -3126,12 +3125,12 @@ impl App {
             return;
         }
         for &track in held.difference(&wanted) {
-            self.doc.release_track(track);
+            self.doc.release_timeline(track);
         }
         held.retain(|track| wanted.contains(track));
         let mut added = false;
         for &track in &wanted {
-            if !held.contains(&track) && self.doc.retain_track(track).is_ok() {
+            if !held.contains(&track) && self.doc.retain_timeline(track).is_ok() {
                 held.insert(track);
                 added = true;
             }

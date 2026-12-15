@@ -6,7 +6,7 @@ use crate::data::loaded_tracks::LoadedRelation;
 use crate::data::source::Generator;
 use crate::data::transactions::{
     AttributeValue, Attributes, Relation, SharedValue, Track, Transaction, TransactionAttribute,
-    TransactionEvent, TransactionStage,
+    TransactionAttributes, TransactionEvent, TransactionStage,
 };
 
 use serde::{Serialize, Serializer, ser::SerializeSeq};
@@ -301,6 +301,12 @@ impl Serialize for View<'_, '_, Generator> {
     }
 }
 
+impl Serialize for View<'_, '_, TransactionAttributes> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.value.iter().map(|field| self.table.wrap(field)))
+    }
+}
+
 impl Serialize for View<'_, '_, TransactionAttribute> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let (v, t) = (self.value, self.table);
@@ -319,7 +325,7 @@ impl Serialize for View<'_, '_, Transaction> {
             v.status as u8,
             v.kind as u8,
             &v.parent,
-            t.wrap(v.attributes.as_slice()),
+            t.wrap(&v.attributes),
             t.wrap(v.events.as_slice()),
             t.wrap(v.stages.as_slice()),
         )

@@ -5600,7 +5600,7 @@ mod tests {
 
         let key = "gpu.ενεργές_μονάδες".repeat(8);
         let mut record = transaction(1, 0, "row");
-        record.attributes_mut()[1].key = key.clone();
+        record.attributes_mut()[1].key = key.clone().into();
         let mut model = generator_model(vec![record]);
         model.edit_columns(|c| c.toggle_transaction(TransactionColumn::Attribute(key.clone())));
         model.edit_columns(|c| c.move_transaction(7, Some(0)));
@@ -5894,7 +5894,7 @@ mod tests {
         record
             .attributes_mut()
             .extend((0..20).map(|index| TransactionAttribute {
-                key: format!("field{index}"),
+                key: format!("field{index}").into(),
                 value: AttributeValue::Text("α".repeat(20)),
             }));
         let records = (0..300)
@@ -5923,7 +5923,7 @@ mod tests {
         assert!(model.window.bytes <= PANEL_BYTES as usize / 2);
 
         let mut record = transaction(1, 0, "row");
-        record.attributes_mut()[1].key = "α".repeat(1000);
+        record.attributes_mut()[1].key = "α".repeat(1000).into();
         let preview = model.transaction_cell(&record, 6, 32).text;
         assert!(preview.ends_with('…'));
         assert!(preview.len() <= 32);

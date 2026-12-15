@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     ops::Range,
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -15,8 +15,8 @@ use std::{
 use super::{
     loaded_tracks::{LoadBudget, LoadedGenerator, TransactionLocation},
     transactions::{
-        AttributeValue, DEFAULT_LANE, TrackRef, Transaction, TransactionAttribute, TransactionRef,
-        TransactionStage,
+        AttributeValue, DEFAULT_LANE, TrackRef, Transaction, TransactionAttribute,
+        TransactionAttributes, TransactionRef, TransactionStage,
     },
     vtr_source::{LocalReader, ProjectionRequest},
     vtr_values::record_label,
@@ -130,7 +130,7 @@ struct PendingOwner {
     status: vtr::Status,
     kind: vtr::SpanKind,
     parent: Option<TransactionRef>,
-    attributes: Arc<Vec<TransactionAttribute>>,
+    attributes: TransactionAttributes,
     stages: Vec<StageInstance>,
 }
 
@@ -141,7 +141,7 @@ struct Builder<'a> {
     budget: LoadBudget,
     geometry: StageGeometry,
     shapes: HashMap<Shape, u32>,
-    labels: HashMap<Option<String>, Arc<Vec<TransactionAttribute>>>,
+    labels: HashMap<Option<String>, TransactionAttributes>,
     rows: Vec<PendingOwner>,
     has_located: bool,
 }
@@ -237,15 +237,14 @@ impl<'a> Builder<'a> {
                 (size_of::<TransactionAttribute>() + 96 + label.as_ref().map_or(0, |s| s.len() * 2))
                     as u64,
             )?;
-            let attrs = Arc::new(
-                label
-                    .iter()
-                    .map(|text| TransactionAttribute {
-                        key: "vtr.label".into(),
-                        value: AttributeValue::Text(text.clone()),
-                    })
-                    .collect::<Vec<_>>(),
-            );
+            let attrs: TransactionAttributes = label
+                .iter()
+                .map(|text| TransactionAttribute {
+                    key: "vtr.label".into(),
+                    value: AttributeValue::Text(text.clone()),
+                })
+                .collect::<Vec<_>>()
+                .into();
             self.labels.insert(label, attrs.clone());
             attrs
         };

@@ -1173,7 +1173,7 @@ impl Document {
                     .keys()
                     .filter_map(move |&(track, projection)| {
                         if track.trace != trace
-                            || projection != TransactionProjection::Pipeline
+                            || projection != TransactionProjection::Timeline
                             || self.table_rows(track).is_some_and(|rows| rows.is_ok())
                         {
                             return None;

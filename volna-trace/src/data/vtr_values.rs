@@ -300,7 +300,7 @@ pub(super) fn record_attributes(
             key: if key == "vtr.label" && matches!(value.resolved(), AttributeValue::Text(_)) {
                 key.into()
             } else {
-                format!("attributes.{key}")
+                smol_str::format_smolstr!("attributes.{key}")
             },
             value,
         });
@@ -326,9 +326,9 @@ pub(super) fn record_attributes(
         AttributeValue::Map(fields) => {
             attrs.extend(fields.into_iter().map(|(key, value)| TransactionAttribute {
                 key: if key == "vtr.label" && matches!(value.resolved(), AttributeValue::Text(_)) {
-                    key
+                    key.into()
                 } else {
-                    format!("payload.{key}")
+                    smol_str::format_smolstr!("payload.{key}")
                 },
                 value,
             }));

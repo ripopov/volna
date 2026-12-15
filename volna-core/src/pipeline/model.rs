@@ -430,7 +430,7 @@ impl PipelineModel {
         if !self.attached {
             return SourceLoadStatus::Unavailable;
         }
-        match doc.pipeline_track(track) {
+        match doc.timeline_track(track) {
             Some(TrackLoadState::Ready(loaded)) => SourceLoadStatus::Ready {
                 count: loaded
                     .generators
@@ -460,7 +460,7 @@ impl PipelineModel {
     ) -> Option<(TraceId, &'a [Arc<LoadedGenerator>])> {
         let source = self.sources.get(source_index)?;
         let track = source.track.track()?;
-        match doc.pipeline_track(track) {
+        match doc.timeline_track(track) {
             Some(TrackLoadState::Ready(loaded)) => Some((track.trace, &loaded.generators)),
             _ => None,
         }
@@ -523,7 +523,7 @@ impl PipelineModel {
             self.is_source_effectively_visible(i)
                 && s.track
                     .track()
-                    .is_some_and(|t| matches!(doc.pipeline_track(t), Some(TrackLoadState::Loading)))
+                    .is_some_and(|t| matches!(doc.timeline_track(t), Some(TrackLoadState::Loading)))
         }) {
             return false;
         }
@@ -579,9 +579,9 @@ impl PipelineModel {
         let mut retained = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
             if let Some(track) = source.track.track() {
-                if let Err(err) = doc.retain_pipeline(track) {
+                if let Err(err) = doc.retain_timeline(track) {
                     for prev in retained {
-                        doc.release_pipeline(prev);
+                        doc.release_timeline(prev);
                     }
                     return Err(err);
                 }
@@ -605,7 +605,7 @@ impl PipelineModel {
         let mut retiring = Vec::new();
         for source in &self.sources {
             if let Some(track) = source.track.track() {
-                if let Some(TrackLoadState::Ready(loaded)) = doc.pipeline_track(track) {
+                if let Some(TrackLoadState::Ready(loaded)) = doc.timeline_track(track) {
                     retiring.extend(
                         loaded
                             .generators
@@ -614,7 +614,7 @@ impl PipelineModel {
                             .cloned(),
                     );
                 }
-                doc.release_pipeline(track);
+                doc.release_timeline(track);
             }
         }
         self.attached = false;
@@ -746,9 +746,9 @@ impl PipelineModel {
                     let mut newly_retained = Vec::new();
                     for &track in &new_tracks {
                         if !old_tracks.contains(&track) {
-                            if let Err(err) = doc.retain_pipeline(track) {
+                            if let Err(err) = doc.retain_timeline(track) {
                                 for prev in newly_retained {
-                                    doc.release_pipeline(prev);
+                                    doc.release_timeline(prev);
                                 }
                                 return Err(err);
                             }
@@ -757,7 +757,7 @@ impl PipelineModel {
                     }
                     for &track in &old_tracks {
                         if !new_tracks.contains(&track) {
-                            doc.release_pipeline(track);
+                            doc.release_timeline(track);
                         }
                     }
                 }
@@ -814,7 +814,7 @@ impl PipelineModel {
         if self.attached
             && let Some(resolved) = track.track()
         {
-            doc.retain_pipeline(resolved)?;
+            doc.retain_timeline(resolved)?;
         }
         self.note_sources_before("Add pipeline source");
         let slot = self.next_color_slot;
@@ -844,7 +844,7 @@ impl PipelineModel {
         if self.attached
             && let Some(track) = removed.track.track()
         {
-            doc.release_pipeline(track);
+            doc.release_timeline(track);
         }
         self.focused_source = match self.focused_source {
             Some(f) if f == index => {
@@ -1246,7 +1246,7 @@ impl PipelineModel {
                 let Some(track) = source.track.track() else {
                     continue;
                 };
-                let Some(TrackLoadState::Ready(loaded)) = doc.pipeline_track(track) else {
+                let Some(TrackLoadState::Ready(loaded)) = doc.timeline_track(track) else {
                     continue;
                 };
                 for g in &loaded.generators {
@@ -1393,7 +1393,7 @@ impl PipelineModel {
                 any_unresolved = true;
                 continue;
             };
-            match doc.pipeline_track(track) {
+            match doc.timeline_track(track) {
                 Some(TrackLoadState::Ready(loaded)) => {
                     ready_gens += loaded.generators.len();
                     for g in &loaded.generators {
@@ -1476,7 +1476,7 @@ impl PipelineModel {
             let Some(track) = source.track.track() else {
                 continue;
             };
-            if let Some(TrackLoadState::Ready(loaded)) = doc.pipeline_track(track) {
+            if let Some(TrackLoadState::Ready(loaded)) = doc.timeline_track(track) {
                 for g in &loaded.generators {
                     streams.push(RowStream {
                         source_index: i,
@@ -1606,7 +1606,7 @@ impl PipelineModel {
         let mut by_source = Vec::new();
         for (i, source) in self.sources.iter().enumerate() {
             if let Some(track) = source.track.track()
-                && let Some(TrackLoadState::Ready(loaded)) = doc.pipeline_track(track)
+                && let Some(TrackLoadState::Ready(loaded)) = doc.timeline_track(track)
             {
                 all_gens.extend(loaded.generators.iter().cloned());
                 by_source.push((i, loaded.generators.clone()));
@@ -1627,7 +1627,7 @@ impl PipelineModel {
         }
         for source in &self.sources {
             if let Some(track) = source.track.track() {
-                retried |= doc.retry_pipeline(track);
+                retried |= doc.retry_timeline(track);
             }
         }
         retried
