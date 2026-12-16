@@ -1681,12 +1681,11 @@ impl WaveModel {
                 parent = tree::parent(&self.items, index);
             }
         }
-        let selection = RowSelection {
-            selected,
-            anchor: Some(anchor),
-        };
         if insert.is_empty() {
-            self.set_row_selection(selection);
+            self.set_row_selection(RowSelection {
+                selected,
+                anchor: Some(anchor),
+            });
         } else {
             self.show_lane_rulers(doc, &insert);
             let label = format!("Add {}", count(insert.len(), "row", "rows"));
@@ -1697,7 +1696,7 @@ impl WaveModel {
                     remove: 0,
                     insert,
                 }],
-                selection,
+                self.row_selection(),
             );
         }
         self.reveal_row = Some(anchor);

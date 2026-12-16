@@ -384,6 +384,7 @@ fn memory_limits_apply_live_so_a_failed_load_succeeds_on_retry() {
     app.handle(Command::Action(volna_core::Action::NewPanel));
     let resident = app.status().memory.unwrap().used;
     let retry = |app: &mut App| {
+        app.handle(Command::Action(Action::SelectAll));
         app.handle(Command::Action(volna_core::Action::RemoveSelected));
         app.handle(Command::AddVars(a_all(vec![0])));
         complete_pending(app);

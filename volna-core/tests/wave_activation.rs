@@ -81,7 +81,7 @@ fn mixed_activation_and_add_to_waves_share_order_deduplication_and_one_undo_step
     assert_eq!(app.panels.len(), 1);
     let w = app.panels.waves(waves).unwrap();
     assert_eq!(w.items().len(), members.len());
-    assert_eq!(w.selected, (0..members.len()).collect());
+    assert!(w.selected.is_empty());
     assert!(matches!(w.items()[0].row, WaveRow::Lane(_)));
     assert!(matches!(w.items()[1].row, WaveRow::Signal(_)));
     assert!(matches!(w.items()[2].row, WaveRow::Clock(_)));
@@ -307,8 +307,8 @@ fn mixed_existing_and_new_rows_restore_selection_through_undo_and_redo() {
     app.handle(Command::ActivateMembers(members.clone()));
     let w = app.panels.waves(waves).unwrap();
     assert_eq!(w.items().len(), 4);
-    assert_eq!(w.selected, BTreeSet::from([0, 2, 3]));
-    assert_eq!(w.anchor, Some(2));
+    assert_eq!(w.selected, BTreeSet::from([1]));
+    assert_eq!(w.anchor, Some(1));
     app.handle(Command::Undo);
     let w = app.panels.waves(waves).unwrap();
     assert_eq!(w.items().len(), 2);
@@ -317,8 +317,8 @@ fn mixed_existing_and_new_rows_restore_selection_through_undo_and_redo() {
     app.handle(Command::Redo);
     let w = app.panels.waves(waves).unwrap();
     assert_eq!(w.items().len(), 4);
-    assert_eq!(w.selected, BTreeSet::from([0, 2, 3]));
-    assert_eq!(w.anchor, Some(2));
+    assert_eq!(w.selected, BTreeSet::from([1]));
+    assert_eq!(w.anchor, Some(1));
     let revision = app.history.revision();
     app.handle(Command::AddToWaves(members));
     assert_eq!(app.history.revision(), revision);

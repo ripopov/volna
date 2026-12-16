@@ -668,7 +668,7 @@ fn add_to_waves_loads_shares_and_releases_generator_records() {
     let (mut app, _session, waves, tracks) = with_lanes(&[CPU0, CPU1]);
     let w = app.panels.waves(waves).unwrap();
     assert_eq!(w.items().len(), 2);
-    assert_eq!(w.selected.iter().copied().collect::<Vec<_>>(), [0, 1]);
+    assert!(w.selected.is_empty());
     let heights: Vec<_> = w.items().iter().map(|r| r.height().multiple()).collect();
     assert_eq!(heights, [4, 4]);
     let cpu1 = w.items()[1].lane().unwrap();
@@ -1115,6 +1115,7 @@ fn bars_keep_separate_rows_and_occupancy_expands_only_on_request() {
     frame_w(&mut app, waves, 520.0);
     let scene = frame_w(&mut app, waves, 520.0);
     assert!(!scene.texts().any(|text| text.starts_with("occupancy ·")));
+    app.handle(Command::Action(Action::SelectAll));
     app.handle(Command::OpenSignalMenu(waves));
     app.handle(Command::MenuSelect(waves, MenuAction::Occupancy(true)));
     let scene = frame_w(&mut app, waves, 520.0);
@@ -1285,12 +1286,14 @@ fn optional_index_refusal_keeps_records_available_retries_and_rejects_stale_resu
     };
     let old_index = Arc::downgrade(index);
     app.handle(Command::Panels(PanelsCommand::Focus(waves)));
+    app.handle(Command::Action(Action::SelectAll));
     app.handle(Command::Action(Action::RemoveSelected));
     assert!(app.doc.transaction_index(track).is_none());
     assert!(old_index.upgrade().is_none());
     assert!(app.doc.resident_generator(track).is_some());
     app.handle(Command::AddToWaves(vec![member]));
     let pending = app.take_requests().remove(0);
+    app.handle(Command::Action(Action::SelectAll));
     app.handle(Command::Action(Action::RemoveSelected));
     app.handle(Command::AddToWaves(vec![member]));
     let current = app.take_requests().remove(0);
@@ -1313,6 +1316,7 @@ fn optional_index_refusal_keeps_records_available_retries_and_rejects_stale_resu
         app.doc.transaction_index(track),
         Some(AnalysisLoad::Ready(_))
     ));
+    app.handle(Command::Action(Action::SelectAll));
     app.handle(Command::Action(Action::RemoveSelected));
     budget.set_object_limit(1);
     app.handle(Command::AddToWaves(vec![member]));

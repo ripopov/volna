@@ -621,6 +621,7 @@ fn cancelled_and_superseded_previews_cannot_publish_late_results() {
 #[test]
 fn a_changed_row_list_rejects_apply_without_replacing_the_wrong_row() {
     let (_file, mut app) = fixture();
+    app.handle(Command::Action(Action::SelectAll));
     command(&mut app, Average::Create(Some(0)));
     draft(&mut app, "4 us");
     pump(&mut app);

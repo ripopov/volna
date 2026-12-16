@@ -1937,7 +1937,11 @@ fn sampling_defaults_preserve_saved_measurements_and_survive_reopening() {
     let (_file, mut app) = fixture();
     app.handle(Command::AddVars(a_all([4])));
     let panel = app.panels.focused_id();
-    app.handle(Command::OpenSignalMenu(panel));
+    app.panels.waves_mut(panel).unwrap().open_signal_menu(
+        &app.doc,
+        1,
+        volna_core::geometry::point(0.0, 0.0),
+    );
     let menu = app.panels.focused_waves().unwrap().menu.as_ref().unwrap();
     let action = menu
         .items()
@@ -2354,6 +2358,7 @@ fn partially_captured_expressions_do_not_claim_one_sampling_rule() {
 fn deriving_from_an_applied_signal_adds_a_dependent_row() {
     use volna_core::wave::model::MenuAction;
     let (_file, mut app) = fixture();
+    app.handle(Command::Action(Action::SelectAll));
     command(&mut app, Derive::Create(None));
     formula(&mut app, "a + 1");
     command(&mut app, Derive::Apply);

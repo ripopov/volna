@@ -96,6 +96,7 @@ fn missing_rows_scopes_and_unknown_translators_survive_without_guessing() {
     assert!(row.source.signal().is_none());
     assert!(row.history.is_none());
     assert_eq!(value(&app), saved);
+    app.handle(Command::Action(Action::SelectAll));
     app.handle(Command::Action(Action::CycleFormat));
     assert_ne!(value(&app)["panels"][0]["rows"][1]["format"], "future-bus");
 }
@@ -1006,6 +1007,7 @@ fn row_height_changes_schedule_an_autosave() {
     let mut app = persistent_app();
     let now = Instant::now();
     app.handle_at(Command::AddVars(a_all(vec![0, 1])), now);
+    app.handle(Command::Action(Action::SelectAll));
     for command in [
         Command::Action(Action::IncreaseRowHeight),
         Command::Action(Action::DecreaseRowHeight),

@@ -2841,6 +2841,7 @@ fn signal_menu_height_submenu_and_row_height_actions(cx: &mut TestAppContext) {
         .update(cx, |ws, window, cx| {
             ws.set_session(Arc::new(ProceduralTrace::new(100)), cx);
             ws.dispatch(Command::AddVars(a_all(vec![0, 1, 2])), Some(window), cx);
+            ws.dispatch(Command::Action(Action::SelectAll), Some(window), cx);
         })
         .unwrap();
     let mut vcx = VisualTestContext::from_window(root.into(), cx);
@@ -3645,6 +3646,7 @@ fn signal_format_menu_fits_narrow_windows_in_both_themes(cx: &mut TestAppContext
                     ws.set_session(trace, cx);
                     ws.app.sidebar_visible = false;
                     ws.dispatch(Command::AddVars(a_all(vec![vector])), Some(window), cx);
+                    ws.dispatch(Command::Action(Action::SelectAll), Some(window), cx);
                     crate::theme::set(crate::theme::CoreTheme::volna(dark), cx);
                     crate::theme::set_zoom(zoom, cx);
                 })
@@ -3874,7 +3876,7 @@ fn bus_keys_and_the_hosted_slice_editor(cx: &mut TestAppContext) {
         .unwrap();
     let mut vcx = VisualTestContext::from_window(root.into(), cx);
     vcx.run_until_parked();
-    vcx.simulate_keystrokes("right");
+    vcx.simulate_keystrokes("down right");
     vcx.run_until_parked();
     window
         .update(&mut vcx, |ws, _, _| {

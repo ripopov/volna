@@ -186,6 +186,7 @@ fn removing_queued_signals_clears_demand_but_active_loads_survive_readd() {
     let (mut app, source) = loaded_app(10);
     let signal = source.hierarchy.var(0).signal;
     app.handle(Command::AddVars(a_all(vec![0])));
+    app.handle(Command::Action(Action::SelectAll));
     app.handle(Command::Action(Action::RemoveSelected));
     assert!(app.take_requests().is_empty());
     assert!(!app.doc.is_pending(a(signal)));
@@ -193,6 +194,7 @@ fn removing_queued_signals_clears_demand_but_active_loads_survive_readd() {
 
     app.handle(Command::AddVars(a_all(vec![0])));
     let active = app.take_requests().pop().unwrap();
+    app.handle(Command::Action(Action::SelectAll));
     app.handle(Command::Action(Action::RemoveSelected));
     assert!(app.take_requests().is_empty());
     assert!(app.doc.is_pending(a(signal)));
@@ -219,6 +221,9 @@ fn removing_one_alias_keeps_the_other_alias_queued() {
     app.handle(Command::AddVars(a_all(vec![
         source.hierarchy.var_count() - 1,
     ])));
+    frame(&mut app, &Theme::one_dark());
+    press_row(&mut app, 1, 0.5, Modifiers::default());
+    release(&mut app);
     app.handle(Command::Action(Action::RemoveSelected));
     complete_pending(&mut app);
     assert_eq!(source.loads.load(SeqCst), 1);
@@ -589,6 +594,7 @@ fn cursor_markers_and_selection_follow_the_document() {
     let (mut app, _) = loaded_app(100);
     let theme = Theme::one_dark();
     app.handle(Command::AddVars(a_all(vec![0, 1, 2])));
+    app.handle(Command::Action(Action::SelectAll));
     complete_pending(&mut app);
     frame(&mut app, &theme);
     let layout = app.panels.focused_waves().unwrap().last_layout().clone();
@@ -1193,6 +1199,7 @@ fn signal_name_menu_opens_and_removes_the_selected_signal_group() {
 
     let (mut app, _) = loaded_app(100);
     app.handle(Command::AddVars(a_all(vec![0, 1, 2])));
+    app.handle(Command::Action(Action::SelectAll));
     complete_pending(&mut app);
     frame(&mut app, &Theme::one_dark());
     let waves = app.panels.focused_id();

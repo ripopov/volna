@@ -42,6 +42,7 @@ fn formula_editor_workflow(cx: &mut TestAppContext, signed: bool) {
         };
         ws.set_session(session, cx);
         ws.dispatch(Command::AddVars(a_all([var])), None, cx);
+        ws.dispatch(Command::Action(volna_core::Action::SelectAll), None, cx);
         if signed {
             let panel = ws.app.panels.focused_id();
             ws.dispatch(Command::OpenSignalMenu(panel), None, cx);
@@ -188,6 +189,7 @@ fn formula_picker_and_expression_create_a_two_input_waveform(cx: &mut TestAppCon
         .unwrap();
         ws.set_session(session, cx);
         ws.dispatch(Command::AddVars(a_all([0])), None, cx);
+        ws.dispatch(Command::Action(volna_core::Action::SelectAll), None, cx);
     });
     vcx.run_until_parked();
     let click = |vcx: &mut VisualTestContext, selector| {
@@ -279,6 +281,7 @@ fn formula_workspace_session(
     ws.update(&mut vcx, |ws, cx| {
         ws.set_session(session, cx);
         ws.dispatch(Command::AddVars(a_all(vars)), None, cx);
+        ws.dispatch(Command::Action(volna_core::Action::SelectAll), None, cx);
     });
     vcx.run_until_parked();
     click_control(&mut vcx, "derive-signal");

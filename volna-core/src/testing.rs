@@ -70,6 +70,7 @@ pub fn add_signal_copies(
     use crate::{Action, Command};
     assert!(count > 0);
     app.handle(Command::AddVars(vars.to_vec()));
+    app.handle(Command::Action(Action::SelectAll));
     app.handle(Command::Action(Action::CopySignals));
     for _ in 1..count {
         app.handle(Command::Action(Action::PasteSignals));
