@@ -1,13 +1,16 @@
 //! Viewer preparation of immutable raw transaction owners: stacking, palettes and
 //! placement.
 
+use super::admission::PackedIndices;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, OnceLock};
 use volna_trace::data::loaded_tracks::{LoadedGenerator as RawGenerator, LoadedTrack as RawTrack};
 use volna_trace::data::loaded_tracks::{LoadedRelation, TransactionLocation};
-use volna_trace::data::pipeline::StageGeometry;
+use volna_trace::data::pipeline::{Header, PipelineSource};
 use volna_trace::data::transactions::{TrackRef, Transaction, TransactionRef, TransactionStage};
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StageCensus {
     pub lanes: Vec<LaneCensus>,
@@ -39,6 +42,7 @@ impl StageCensus {
     async fn add<'a, F: std::future::Future<Output = ()>>(
         &mut self,
         stages: impl IntoIterator<Item = &'a TransactionStage>,
+        repetitions: u64,
         index: &mut StageIndex<'a>,
         reservation: &mut Option<volna_trace::remote::memory::Reservation>,
         checkpoint: &mut impl FnMut() -> F,
@@ -64,7 +68,7 @@ impl StageCensus {
                 });
             }
             let census = &mut self.lanes[lane];
-            census.stages += 1;
+            census.stages += repetitions;
             let (position, hint) = index.cursors[lane];
             if position == 0 {
                 index.touched.push(lane);
@@ -87,8 +91,8 @@ impl StageCensus {
                     census.names.len() - 1
                 })
             };
-            census.names[name].count += 1;
-            census.names[name].position_sum += position;
+            census.names[name].count += repetitions;
+            census.names[name].position_sum += position * repetitions;
             index.cursors[lane] = (position + 1, name + 1);
         }
         for lane in index.touched.drain(..) {
@@ -113,10 +117,45 @@ impl StageCensus {
 }
 
 #[derive(Debug)]
+enum Source {
+    Full(Arc<RawGenerator>),
+    Projected(Box<PipelineSource>),
+}
+
+impl Source {
+    fn full(&self) -> Option<&Arc<RawGenerator>> {
+        match self {
+            Self::Full(raw) => Some(raw),
+            Self::Projected(_) => None,
+        }
+    }
+    fn projection(&self) -> Option<&PipelineSource> {
+        match self {
+            Self::Full(_) => None,
+            Self::Projected(p) => Some(p),
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Full(raw) => raw.transactions().len(),
+            Self::Projected(p) => p.len(),
+        }
+    }
+    fn header(&self, i: usize) -> Header {
+        match self {
+            Self::Full(raw) => Header::from(&raw.transactions()[i]),
+            Self::Projected(p) => p.header(i),
+        }
+    }
+    fn headers(&self) -> impl ExactSizeIterator<Item = Header> + DoubleEndedIterator + Clone {
+        (0..self.len()).map(|i| self.header(i))
+    }
+}
+
+#[derive(Debug)]
 pub struct LoadedGenerator {
-    raw: Arc<RawGenerator>,
-    geometry: Option<StageGeometry>,
-    sub_rows: Vec<usize>,
+    source: Source,
+    sub_rows: PackedIndices,
     points: Option<crate::data::points::PointIndex>,
     depth: usize,
     median_lifetime: u64,
@@ -127,13 +166,94 @@ pub struct LoadedGenerator {
     pub(crate) row_index: Option<crate::pipeline::occupancy::RowIndex>,
     reservation: Option<volna_trace::remote::memory::Reservation>,
 }
-impl std::ops::Deref for LoadedGenerator {
-    type Target = RawGenerator;
-    fn deref(&self) -> &Self::Target {
-        &self.raw
-    }
-}
 impl LoadedGenerator {
+    #[must_use]
+    pub fn full(&self) -> Option<&Arc<RawGenerator>> {
+        self.source.full()
+    }
+    #[must_use]
+    pub fn generator(&self) -> TrackRef {
+        match &self.source {
+            Source::Full(raw) => raw.generator(),
+            Source::Projected(p) => p.generator(),
+        }
+    }
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.source.len()
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    #[must_use]
+    pub fn header(&self, i: usize) -> Header {
+        self.source.header(i)
+    }
+    #[must_use]
+    pub fn begin_bounds(&self) -> Option<(u64, u64)> {
+        (!self.is_empty()).then(|| (self.header(0).begin, self.header(self.len() - 1).begin))
+    }
+    pub fn headers(&self) -> impl ExactSizeIterator<Item = Header> + DoubleEndedIterator + Clone {
+        self.source.headers()
+    }
+    #[must_use]
+    pub fn record(&self, i: usize) -> Cow<'_, Transaction> {
+        match &self.source {
+            Source::Full(raw) => Cow::Borrowed(&raw.transactions()[i]),
+            Source::Projected(p) => Cow::Owned(p.record(i)),
+        }
+    }
+    #[must_use]
+    pub fn children(&self, id: TransactionRef) -> &[TransactionRef] {
+        match &self.source {
+            Source::Full(raw) => raw.children(id),
+            Source::Projected(p) => p.children(id),
+        }
+    }
+    pub fn relations_of(&self, id: TransactionRef) -> impl Iterator<Item = &LoadedRelation> {
+        self.full()
+            .into_iter()
+            .flat_map(move |raw| raw.relations_of(id))
+    }
+    #[must_use]
+    pub fn parent(&self, id: TransactionRef) -> Option<TransactionLocation> {
+        match &self.source {
+            Source::Full(raw) => raw.parent(id),
+            Source::Projected(p) => p.parent(id).map(|transaction| TransactionLocation {
+                transaction,
+                generator: None,
+            }),
+        }
+    }
+    #[must_use]
+    pub fn display_label<'a>(&'a self, tx: &'a Transaction) -> Option<&'a str> {
+        match &self.source {
+            Source::Full(raw) => raw.display_label(tx),
+            Source::Projected(_) => {
+                tx.attributes
+                    .iter()
+                    .find_map(|attr| match (&*attr.key, &attr.value) {
+                        ("vtr.label", volna_trace::data::transactions::AttributeValue::Text(s)) => {
+                            Some(s.as_str())
+                        }
+                        _ => None,
+                    })
+            }
+        }
+    }
+    pub fn visit_window_ordinals(
+        &self,
+        start: u64,
+        end: u64,
+        mut visit: impl FnMut(usize, Header) -> bool,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(start <= end, "transaction window is reversed");
+        match &self.source {
+            Source::Full(raw) => raw.visit_window_ordinals(start, end, |i, tx| visit(i, tx.into())),
+            Source::Projected(p) => Ok(p.visit_window(start, end, visit)),
+        }
+    }
     pub fn prepare(
         raw: Arc<RawGenerator>,
         budget: Option<&volna_trace::remote::memory::MemoryBudget>,
@@ -145,17 +265,16 @@ impl LoadedGenerator {
         budget: Option<&volna_trace::remote::memory::MemoryBudget>,
         checkpoint: impl FnMut() -> F,
     ) -> anyhow::Result<Self> {
-        Self::prepare_rows(raw, None, budget, checkpoint).await
+        Self::prepare_rows(Source::Full(raw), budget, checkpoint).await
     }
 
     pub(crate) fn project(
-        (raw, geometry): volna_trace::data::pipeline::PipelineSource,
+        projection: PipelineSource,
         budget: Option<&volna_trace::remote::memory::MemoryBudget>,
     ) -> anyhow::Result<LoadedTrack> {
-        let track = raw.generator();
+        let track = projection.generator();
         let generator = prepare_synchronously(Self::prepare_rows(
-            Arc::new(raw),
-            Some(geometry),
+            Source::Projected(Box::new(projection)),
             budget,
             || std::future::ready(()),
         ))?;
@@ -167,51 +286,50 @@ impl LoadedGenerator {
 
     #[must_use]
     pub fn transaction_ordinal(&self, id: TransactionRef) -> Option<usize> {
-        self.raw
-            .transaction_ordinal(id)
-            .or_else(|| self.geometry.as_ref()?.activity_ordinal(&self.raw, id))
+        match &self.source {
+            Source::Full(raw) => raw.transaction_ordinal(id),
+            Source::Projected(p) => p.transaction_ordinal(id),
+        }
     }
 
     #[must_use]
-    pub fn transaction(&self, id: TransactionRef) -> Option<&Transaction> {
-        self.transactions().get(self.transaction_ordinal(id)?)
+    pub fn transaction(&self, id: TransactionRef) -> Option<Cow<'_, Transaction>> {
+        Some(self.record(self.transaction_ordinal(id)?))
     }
 
-    /// Index builders need only a stage's name, lane and absolute interval.
     pub(crate) fn pipeline_stage_times(
         &self,
         ordinal: usize,
     ) -> impl Iterator<Item = (&TransactionStage, u64, Option<u64>)> {
-        let tx = &self.transactions()[ordinal];
         let projected = self
-            .geometry
-            .iter()
-            .flat_map(move |g| g.timings(ordinal, tx.begin));
-        projected.chain(
-            tx.stages
+            .source
+            .projection()
+            .into_iter()
+            .flat_map(move |p| p.timings(ordinal));
+        let full = self.full().into_iter().flat_map(move |raw| {
+            raw.transactions()[ordinal]
+                .stages
                 .iter()
-                .map(|stage| (stage, stage.begin, stage.end)),
-        )
+                .map(|stage| (stage, stage.begin, stage.end))
+        });
+        projected.chain(full)
     }
 
-    pub(crate) fn pipeline_row(&self, ordinal: usize) -> std::borrow::Cow<'_, Transaction> {
-        let tx = &self.transactions()[ordinal];
-        match &self.geometry {
-            Some(geometry) => std::borrow::Cow::Owned(Transaction {
-                stages: geometry.stages(ordinal, tx.begin).collect(),
-                ..tx.clone()
-            }),
-            None => std::borrow::Cow::Borrowed(tx),
+    pub(crate) fn pipeline_row(&self, ordinal: usize) -> Cow<'_, Transaction> {
+        let mut tx = self.record(ordinal);
+        if let Some(p) = self.source.projection() {
+            tx.to_mut().stages = p.stages(ordinal).collect();
         }
+        tx
     }
 
     async fn prepare_rows<F: std::future::Future<Output = ()>>(
-        raw: Arc<RawGenerator>,
-        geometry: Option<StageGeometry>,
+        source: Source,
         budget: Option<&volna_trace::remote::memory::MemoryBudget>,
         mut checkpoint: impl FnMut() -> F,
     ) -> anyhow::Result<Self> {
-        let transactions = raw.transactions();
+        let transactions = source.full().map_or(&[][..], |raw| raw.transactions());
+        let geometry = source.projection();
         let mut order_bytes = 0u64;
         for tx in transactions {
             checkpoint().await;
@@ -219,8 +337,17 @@ impl LoadedGenerator {
                 (tx.stages.len() as u64).saturating_mul(std::mem::size_of::<usize>() as u64),
             );
         }
-        let upper = (transactions.len() as u64)
-            .saturating_mul(128)
+        let row_bytes = if geometry.is_some() {
+            size_of::<usize>() as u64
+        } else {
+            128
+        };
+        let scratch = budget
+            .filter(|_| geometry.is_some())
+            .map(|b| b.reserve((source.len() as u64).saturating_mul(128 - row_bytes)))
+            .transpose()?;
+        let upper = (source.len() as u64)
+            .saturating_mul(row_bytes)
             .saturating_add(256)
             .saturating_add(order_bytes);
         let mut reservation = budget
@@ -228,11 +355,11 @@ impl LoadedGenerator {
             .transpose()?;
         let points = crate::data::points::PointIndex::build(transactions, &mut checkpoint).await;
         let mut sub_rows = Vec::new();
-        sub_rows.try_reserve_exact(transactions.len())?;
+        sub_rows.try_reserve_exact(source.len())?;
         let mut open = std::collections::BinaryHeap::new();
         let mut free = std::collections::BinaryHeap::new();
         let mut depth = 0usize;
-        for tx in transactions {
+        for tx in source.headers() {
             checkpoint().await;
             if points.is_some() {
                 sub_rows.push(0);
@@ -257,21 +384,18 @@ impl LoadedGenerator {
             open.push(std::cmp::Reverse((tx.end, tx.begin == tx.end, row)));
         }
         let mut stage_census = StageCensus::default();
-        let mut stages_exceed_owner = geometry.as_ref().is_some_and(StageGeometry::exceeds_owner);
+        let mut stages_exceed_owner = geometry.is_some_and(PipelineSource::exceeds_owner);
         let mut index = StageIndex::default();
-        for (ordinal, tx) in transactions.iter().enumerate() {
-            checkpoint().await;
-            if let Some(geometry) = &geometry {
+        if let Some(geometry) = geometry {
+            for (count, stages) in geometry.stage_sequences() {
+                checkpoint().await;
                 stage_census
-                    .add(
-                        geometry.templates(ordinal),
-                        &mut index,
-                        &mut reservation,
-                        &mut checkpoint,
-                    )
+                    .add(stages, count, &mut index, &mut reservation, &mut checkpoint)
                     .await?;
-                continue;
             }
+        }
+        for tx in transactions {
+            checkpoint().await;
             if !stages_exceed_owner {
                 stages_exceed_owner = tx
                     .stages
@@ -279,13 +403,13 @@ impl LoadedGenerator {
                     .any(|s| s.begin < tx.begin || s.end.unwrap_or(tx.end) > tx.end);
             }
             stage_census
-                .add(&tx.stages, &mut index, &mut reservation, &mut checkpoint)
+                .add(&tx.stages, 1, &mut index, &mut reservation, &mut checkpoint)
                 .await?;
         }
         drop(index);
         let median_lifetime = {
-            let mut lifetimes = Vec::with_capacity(transactions.len());
-            for tx in transactions {
+            let mut lifetimes = Vec::with_capacity(source.len());
+            for tx in source.headers() {
                 checkpoint().await;
                 lifetimes.push(tx.end - tx.begin);
             }
@@ -303,17 +427,18 @@ impl LoadedGenerator {
         // Only the transaction inspector needs lane order. Reserve its eventual
         // storage now so opening a detail view cannot exceed the track budget.
         if geometry.is_none() {
-            stage_order.resize_with(transactions.len(), OnceLock::new);
+            stage_order.resize_with(source.len(), OnceLock::new);
         }
         drop(open);
         drop(free);
+        let sub_rows = PackedIndices::from_rows(sub_rows, depth);
         let bytes = points
             .as_ref()
             .map_or(0, crate::data::points::PointIndex::bytes)
             + palette.resident_bytes()
             + (stage_order.capacity() * std::mem::size_of::<OnceLock<Box<[usize]>>>()) as u64
             + order_bytes
-            + (sub_rows.capacity() * std::mem::size_of::<usize>()) as u64
+            + sub_rows.bytes() as u64
             + stage_census.bytes();
         if let Some(r) = &mut reservation {
             anyhow::ensure!(
@@ -322,9 +447,9 @@ impl LoadedGenerator {
             );
             r.shrink(r.bytes() - bytes)?;
         }
+        drop(scratch);
         let mut generator = Self {
-            raw,
-            geometry,
+            source,
             sub_rows,
             points,
             depth,
@@ -342,7 +467,9 @@ impl LoadedGenerator {
     }
     pub(crate) fn scale_times(&mut self, scale: u64) -> anyhow::Result<()> {
         anyhow::ensure!(scale > 0, "timeline scale must be positive");
-        let raw = &self.raw;
+        let raw = self
+            .full()
+            .ok_or_else(|| anyhow::anyhow!("pipeline projection is already scaled"))?;
         let budget = raw.memory_budget().or_else(|| {
             self.reservation
                 .as_ref()
@@ -391,7 +518,7 @@ impl LoadedGenerator {
         if let Some(reservation) = reservation {
             scaled.set_reservation(reservation)?;
         }
-        self.raw = Arc::new(scaled);
+        self.source = Source::Full(Arc::new(scaled));
         self.median_lifetime = self.median_lifetime.saturating_mul(scale);
         if let Some(index) = &mut self.row_index {
             index.scale_times(scale);
@@ -417,7 +544,11 @@ impl LoadedGenerator {
     }
     #[must_use]
     pub fn sub_row(&self, ordinal: usize) -> usize {
-        self.sub_rows.get(ordinal).copied().unwrap_or(0)
+        if ordinal < self.len() {
+            self.sub_rows.get(ordinal)
+        } else {
+            0
+        }
     }
 
     #[must_use]
@@ -445,7 +576,7 @@ impl LoadedGenerator {
             return &[];
         };
         order.get_or_init(|| {
-            let stages = &self.transactions()[ordinal].stages;
+            let stages = &self.full().unwrap().transactions()[ordinal].stages;
             let mut lanes = HashMap::new();
             for stage in stages {
                 let rank = lanes.len() + 1;
@@ -607,10 +738,10 @@ mod tests {
         });
         let mut prepared =
             LoadedGenerator::new(TrackRef(1), vec![record], HashMap::new(), vec![]).unwrap();
-        let source = prepared.raw.clone();
+        let source = prepared.full().unwrap().clone();
         assert!(prepared.scale_times(2).is_err());
-        assert!(Arc::ptr_eq(&prepared.raw, &source));
-        assert_eq!(prepared.transactions()[0].begin, 1);
+        assert!(Arc::ptr_eq(prepared.full().unwrap(), &source));
+        assert_eq!(prepared.full().unwrap().transactions()[0].begin, 1);
         assert_eq!(prepared.median_lifetime(), 2);
         assert!(prepared.row_index.is_some());
     }
@@ -623,7 +754,7 @@ mod tests {
             records.push(tx(id, begin, begin + (id * 13) % 40));
         }
         let loaded = LoadedGenerator::new(TrackRef(1), records, HashMap::new(), vec![]).unwrap();
-        let txs = loaded.transactions();
+        let txs = loaded.full().unwrap().transactions();
         let mut deepest = 0;
         for (i, a) in txs.iter().enumerate() {
             let open = txs
@@ -652,12 +783,12 @@ mod tests {
         bounds.dedup();
         for time in 0..420 {
             assert_eq!(
-                loaded.next_boundary(time),
+                loaded.full().unwrap().next_boundary(time),
                 bounds.iter().copied().find(|b| *b > time),
                 "next after {time}"
             );
             assert_eq!(
-                loaded.prev_boundary(time),
+                loaded.full().unwrap().prev_boundary(time),
                 bounds.iter().copied().rev().find(|b| *b < time),
                 "prev before {time}"
             );
@@ -665,7 +796,7 @@ mod tests {
         let mut ordinals = vec![];
         loaded
             .visit_window_ordinals(100, 120, |ordinal, tx| {
-                assert_eq!(&txs[ordinal], tx);
+                assert_eq!(Header::from(&txs[ordinal]), tx);
                 ordinals.push(ordinal);
                 true
             })
@@ -673,8 +804,8 @@ mod tests {
         assert!(!ordinals.is_empty());
         let empty = LoadedGenerator::new(TrackRef(1), vec![], HashMap::new(), vec![]).unwrap();
         assert_eq!((empty.depth(), empty.median_lifetime()), (0, 0));
-        assert_eq!(empty.next_boundary(0), None);
-        assert_eq!(empty.prev_boundary(5), None);
+        assert_eq!(empty.full().unwrap().next_boundary(0), None);
+        assert_eq!(empty.full().unwrap().prev_boundary(5), None);
     }
     #[test]
     fn preparation_yields_shares_raw_storage_and_charges_only_its_owners() {
@@ -718,15 +849,15 @@ mod tests {
         };
         assert!(polls > 100, "viewer analysis stays cooperative");
         assert!(
-            Arc::ptr_eq(&prepared.raw, &raw),
+            Arc::ptr_eq(prepared.full().unwrap(), &raw),
             "identity placement shares raw records"
         );
         assert!(budget.used() > 0);
         let original = raw.transactions().to_vec();
         prepared.scale_times(1000).unwrap();
         assert_eq!(raw.transactions(), original);
-        assert_eq!(prepared.transactions()[3].begin, 30_000);
-        assert_eq!(prepared.next_boundary(30_000), Some(35_000));
+        assert_eq!(prepared.full().unwrap().transactions()[3].begin, 30_000);
+        assert_eq!(prepared.full().unwrap().next_boundary(30_000), Some(35_000));
         assert_eq!(prepared.median_lifetime(), 5000);
         drop(prepared);
         assert_eq!(budget.used(), 0);

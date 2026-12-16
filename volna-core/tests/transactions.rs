@@ -252,7 +252,7 @@ fn composed_local_track_load_prepares_with_the_session_budget_and_releases_on_re
         assert_eq!(actual, track);
         if admitted {
             let loaded = result.unwrap();
-            assert_eq!(loaded.generators[0].transactions().len(), 3);
+            assert_eq!(loaded.generators[0].len(), 3);
             assert_eq!(loaded.generators[0].depth(), 3);
             assert_eq!(loaded.generators[0].median_lifetime(), 20);
             assert!(budget.used() > baseline + raw_bytes);

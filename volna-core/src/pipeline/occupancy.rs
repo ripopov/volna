@@ -53,32 +53,26 @@ impl Default for Node {
     }
 }
 
+use volna_trace::data::pipeline::Header;
 pub(crate) trait TransactionTable {
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    fn get(&self, index: usize) -> &Transaction;
+    fn get(&self, index: usize) -> Header;
     fn stage_times(
         &self,
         index: usize,
-    ) -> impl Iterator<Item = (&TransactionStage, u64, Option<u64>)> {
-        self.get(index)
-            .stages
-            .iter()
-            .map(|stage| (stage, stage.begin, stage.end))
-    }
-    fn geometry(&self, index: usize) -> std::borrow::Cow<'_, Transaction> {
-        std::borrow::Cow::Borrowed(self.get(index))
-    }
+    ) -> impl Iterator<Item = (&TransactionStage, u64, Option<u64>)>;
+    fn geometry(&self, index: usize) -> std::borrow::Cow<'_, Transaction>;
 }
 
 impl TransactionTable for crate::data::loaded_tracks::LoadedGenerator {
     fn len(&self) -> usize {
-        self.transactions().len()
+        self.len()
     }
-    fn get(&self, index: usize) -> &Transaction {
-        &self.transactions()[index]
+    fn get(&self, index: usize) -> Header {
+        self.header(index)
     }
     fn stage_times(
         &self,
@@ -91,23 +85,44 @@ impl TransactionTable for crate::data::loaded_tracks::LoadedGenerator {
     }
 }
 
-impl TransactionTable for [Transaction] {
-    fn len(&self) -> usize {
-        <[Transaction]>::len(self)
-    }
-
-    fn get(&self, index: usize) -> &Transaction {
-        &self[index]
+#[cfg(test)]
+trait TestRecords {
+    fn records(&self) -> &[Transaction];
+    fn record(&self, i: usize) -> &Transaction {
+        &self.records()[i]
     }
 }
-
-impl TransactionTable for Vec<Transaction> {
-    fn len(&self) -> usize {
-        Vec::len(self)
+#[cfg(test)]
+impl TestRecords for [Transaction] {
+    fn records(&self) -> &[Transaction] {
+        self
     }
-
-    fn get(&self, index: usize) -> &Transaction {
-        &self[index]
+}
+#[cfg(test)]
+impl TestRecords for Vec<Transaction> {
+    fn records(&self) -> &[Transaction] {
+        self
+    }
+}
+#[cfg(test)]
+impl<T: TestRecords + ?Sized> TransactionTable for T {
+    fn len(&self) -> usize {
+        self.records().len()
+    }
+    fn get(&self, index: usize) -> Header {
+        self.record(index).into()
+    }
+    fn stage_times(
+        &self,
+        index: usize,
+    ) -> impl Iterator<Item = (&TransactionStage, u64, Option<u64>)> {
+        self.record(index)
+            .stages
+            .iter()
+            .map(|stage| (stage, stage.begin, stage.end))
+    }
+    fn geometry(&self, index: usize) -> std::borrow::Cow<'_, Transaction> {
+        std::borrow::Cow::Borrowed(self.record(index))
     }
 }
 
@@ -832,7 +847,7 @@ struct ActivityQuery<'a, T: TransactionTable + ?Sized> {
 }
 
 fn filtered_geometry<'a>(
-    tx: &'a Transaction,
+    tx: Header,
     stages: impl Iterator<Item = (&'a TransactionStage, u64, Option<u64>)> + 'a,
     stage_filter: Option<StageAnchorFilter<'a>>,
 ) -> impl Iterator<Item = Span> + 'a {
@@ -843,11 +858,18 @@ fn filtered_geometry<'a>(
     });
     stages
         .filter(move |(stage, _, _)| stage_filter.is_none_or(|f| !f.is_stage_hidden(stage)))
-        .map(|(_, begin, end)| Span {
+        .map(move |(_, begin, end)| Span {
             begin,
             end: end.unwrap_or(tx.end).max(begin),
         })
         .chain(fallback)
+}
+
+impl Span {
+    fn joins(self, next: Self) -> bool {
+        next.begin < self.end
+            || (next.begin == self.end && (next.end > next.begin || self.begin == self.end))
+    }
 }
 
 fn insert(union: &mut Vec<Span>, span: Span) {
@@ -856,11 +878,7 @@ fn insert(union: &mut Vec<Span>, span: Span) {
     let mut len = 0;
     for i in 0..union.len() {
         let span = union[i];
-        if len > 0
-            && (span.begin < union[len - 1].end
-                || span.begin == union[len - 1].end && span.end > span.begin
-                || span.begin == union[len - 1].begin && span.end == union[len - 1].end)
-        {
+        if len > 0 && union[len - 1].joins(span) {
             union[len - 1].end = union[len - 1].end.max(span.end);
         } else {
             union[len] = span;
@@ -905,7 +923,14 @@ fn raster_source_range_filtered<T: TransactionTable + ?Sized>(
             continue;
         };
         let tx = records.get(row);
-        for span in filtered_geometry(tx, records.stage_times(row), stage_filter) {
+        let mut spans = filtered_geometry(tx, records.stage_times(row), stage_filter).peekable();
+        while let Some(mut span) = spans.next() {
+            // A point at the excluded right endpoint can light the next pixel.
+            while let Some(next) =
+                spans.next_if(|next| next.begin >= span.begin && span.joins(*next))
+            {
+                span.end = span.end.max(next.end);
+            }
             if let Some(x) = map.x.interval(span.begin, span.end) {
                 mask.fill(x, y.clone());
             }
@@ -1196,13 +1221,13 @@ mod tests {
         reads: std::cell::Cell<usize>,
     }
 
-    impl TransactionTable for CountingTable<'_> {
-        fn len(&self) -> usize {
-            self.records.len()
+    impl TestRecords for CountingTable<'_> {
+        fn records(&self) -> &[Transaction] {
+            self.records
         }
-        fn get(&self, index: usize) -> &Transaction {
+        fn record(&self, i: usize) -> &Transaction {
             self.reads.set(self.reads.get() + 1);
-            &self.records[index]
+            &self.records[i]
         }
     }
 

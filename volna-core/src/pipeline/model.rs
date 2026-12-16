@@ -432,11 +432,7 @@ impl PipelineModel {
         }
         match doc.timeline_track(track) {
             Some(TrackLoadState::Ready(loaded)) => SourceLoadStatus::Ready {
-                count: loaded
-                    .generators
-                    .iter()
-                    .map(|g| g.transactions().len())
-                    .sum(),
+                count: loaded.generators.iter().map(|g| g.len()).sum(),
             },
             Some(TrackLoadState::Loading) => SourceLoadStatus::Loading,
             Some(TrackLoadState::Failed(err)) => SourceLoadStatus::Failed(err.clone()),
@@ -610,7 +606,7 @@ impl PipelineModel {
                         loaded
                             .generators
                             .iter()
-                            .filter(|g| g.transactions().len() >= BACKGROUND_ROWS)
+                            .filter(|g| g.len() >= BACKGROUND_ROWS)
                             .cloned(),
                     );
                 }
@@ -1250,7 +1246,7 @@ impl PipelineModel {
                     continue;
                 };
                 for g in &loaded.generators {
-                    total_tx += g.transactions().len() as u64;
+                    total_tx += g.len() as u64;
                     if let Some(lane) = g.stage_census().lanes.iter().find(|l| l.lane == primary) {
                         for entry in &lane.names {
                             if let Some(rank) = self.palette.rank(&entry.name) {
@@ -1397,7 +1393,7 @@ impl PipelineModel {
                 Some(TrackLoadState::Ready(loaded)) => {
                     ready_gens += loaded.generators.len();
                     for g in &loaded.generators {
-                        total_rows += g.transactions().len();
+                        total_rows += g.len();
                         let entry = (i, track.trace, Arc::as_ptr(g) as usize);
                         if fp.get(fp_idx) != Some(&entry) {
                             fp_ok = false;

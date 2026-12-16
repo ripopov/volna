@@ -1156,8 +1156,7 @@ fn session_first_other(app: &App, track: TrackRef, not: TransactionRef) -> Trans
     app.doc
         .resident_generator(a(track))
         .unwrap()
-        .transactions()
-        .iter()
+        .headers()
         .map(|tx| tx.id)
         .find(|id| *id != not)
         .unwrap()

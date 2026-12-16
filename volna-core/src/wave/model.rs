@@ -3779,7 +3779,7 @@ impl WaveModel {
         let width = layout.wave_width_f64();
         if generator.points().is_some() {
             let group = self.point_hit(doc, row, p)?;
-            let tx = &generator.transactions()[group.records.start];
+            let tx = &generator.full()?.transactions()[group.records.start];
             return Some((
                 Traced::new(lane.source.trace(), tx.generator),
                 tx.id,
@@ -3808,7 +3808,7 @@ impl WaveModel {
         let time = viewport.time_at(f64::from(p.x - layout.waves.left()), width);
         let tolerance = 3.0 * f64::from(layout.zoom) / ppu;
         let ordinal = lane::hit(index, sub, time, tolerance)?;
-        let tx = &generator.transactions()[ordinal];
+        let tx = generator.record(ordinal);
         Some((Traced::new(lane.source.trace(), tx.generator), tx.id, None))
     }
 
@@ -3832,7 +3832,7 @@ impl WaveModel {
             return None;
         }
         super::points::layout(
-            generator.transactions(),
+            generator.full()?.transactions(),
             index,
             self.viewport(doc),
             area,

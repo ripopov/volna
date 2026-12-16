@@ -51,6 +51,8 @@ fn point_generators_open_on_waves_and_group_details_preserve_record_identity() {
         let generator = lane.generator(&app.doc).unwrap();
         assert_eq!(generator.points().unwrap().kind, kind);
         let burst = generator
+            .full()
+            .unwrap()
             .transactions()
             .chunk_by(|a, b| a.begin == b.begin)
             .max_by_key(|g| g.len())
@@ -82,7 +84,7 @@ fn point_generators_open_on_waves_and_group_details_preserve_record_identity() {
             let l = w.last_layout();
             let g = w.items()[0].lane().unwrap().generator(&app.doc).unwrap();
             points::layout(
-                g.transactions(),
+                g.full().unwrap().transactions(),
                 g.points().unwrap(),
                 w.viewport(&app.doc),
                 Rect::from_xywh(l.waves.left(), l.row_y(0), l.waves.width(), l.row_height(0)),
@@ -213,6 +215,8 @@ fn point_generators_open_on_waves_and_group_details_preserve_record_identity() {
         let different = app
             .doc
             .resident_generator(track)
+            .unwrap()
+            .full()
             .unwrap()
             .transactions()
             .iter()

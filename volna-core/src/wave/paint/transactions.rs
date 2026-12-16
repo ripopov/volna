@@ -53,7 +53,7 @@ pub(super) fn paint(
     let inset = z(2.0);
     let bar_h = (geometry.sub_h - 2.0 * inset).max(1.0);
     let font = (bar_h * 0.9).min(t.mono_size);
-    let records = generator.transactions();
+
     let mut batches: [Bars; 4] = std::array::from_fn(|_| Bars::default());
     let mut label_count = 0;
     let columns = (waves.width().ceil().max(1.0) as usize).min(PIXELS);
@@ -66,7 +66,7 @@ pub(super) fn paint(
         let top = geometry.sub_top(sub) + inset;
         if let Some(candidates) = *detail {
             for &ordinal in candidates {
-                let tx = &records[ordinal];
+                let tx = generator.header(ordinal);
                 let xa = x_of(tx.begin);
                 let xb = x_of(tx.end).max(xa + z(2.0)).min(waves.right());
                 let rect = Rect::from_xywh(xa, top, (xb - xa).max(0.0), bar_h);
@@ -80,7 +80,7 @@ pub(super) fn paint(
                     tx.end as f64 <= viewport.end,
                 );
                 if label_count < LABELS && bar_h >= z(8.0) && xb - xa > z(16.0) {
-                    let text = lane::label(generator, tx);
+                    let text = lane::label(generator, &generator.record(ordinal));
                     let padding = if tx.status == Status::Aborted {
                         14.0
                     } else {
@@ -105,7 +105,7 @@ pub(super) fn paint(
                 push_horizontal_run(&mut batches[batch(status)].dense, rect);
                 if outlined != Some(ordinal) {
                     outlined = Some(ordinal);
-                    let tx = &records[ordinal];
+                    let tx = generator.header(ordinal);
                     let xa = x_of(tx.begin);
                     let xb = x_of(tx.end);
                     if xb - xa > 2.0 {
@@ -154,7 +154,7 @@ pub(super) fn paint(
             if let Some(selected) = selection.filter(|s| Some(s.track) == lane.track())
                 && let Some(ordinal) = generator.transaction_ordinal(selected.id)
             {
-                let tx = &records[ordinal];
+                let tx = generator.header(ordinal);
                 if tx.begin as f64 <= viewport.end && tx.end as f64 >= viewport.start {
                     let row = generator.sub_row(ordinal);
                     let visible =

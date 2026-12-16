@@ -3502,7 +3502,7 @@ mod tests {
             MemoryBudget::new(16 * 1024 * 1024),
             Translators::builtin(),
         );
-        model.set_generator(generator.rows().clone());
+        model.set_generator(generator.full().unwrap().rows().clone());
         model.state = TableState::Ready;
         model
     }
@@ -5991,7 +5991,7 @@ mod tests {
             MemoryBudget::new(16 * 1024 * 1024),
             Translators::builtin(),
         );
-        model.set_generator(generator.rows().clone());
+        model.set_generator(generator.full().unwrap().rows().clone());
         model.state = TableState::Ready;
         model.layout.body = Rect::from_xywh(0.0, 0.0, 800.0, 10_000.0);
         model.layout.row_height = ROW_HEIGHT;

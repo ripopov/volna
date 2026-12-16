@@ -1,8 +1,9 @@
 //! Linear-space interval paging, with count and identity rank independent of overlap count.
 
+use super::loaded_tracks::LoadedGenerator;
 use crate::data::admission::Storage;
 use std::ops::Range;
-use volna_trace::data::transactions::Transaction;
+use volna_trace::data::pipeline::Header;
 
 #[derive(Debug)]
 struct Node {
@@ -18,12 +19,12 @@ pub struct Intervals {
     nodes: Vec<Node>,
 }
 
-fn last(tx: &Transaction) -> u64 {
+fn last(tx: Header) -> u64 {
     tx.end.saturating_sub(u64::from(tx.end > tx.begin))
 }
 
 impl Intervals {
-    pub(crate) fn build(records: &[Transaction], storage: &mut Storage) -> anyhow::Result<Self> {
+    pub(crate) fn build(records: &LoadedGenerator, storage: &mut Storage) -> anyhow::Result<Self> {
         let mut out = Self::default();
         let mut ordinals = storage.vec(records.len())?;
         ordinals.extend(0..records.len());
@@ -34,10 +35,10 @@ impl Intervals {
                 storage.release(ordinals)?;
                 continue;
             }
-            let center = records[ordinals[ordinals.len() / 2]].begin;
+            let center = records.header(ordinals[ordinals.len() / 2]).begin;
             let mut sizes = [0; 3];
             for &ordinal in &ordinals {
-                let tx = &records[ordinal];
+                let tx = records.header(ordinal);
                 sizes[if last(tx) < center {
                     0
                 } else if tx.begin > center {
@@ -50,7 +51,7 @@ impl Intervals {
             let mut crossing = storage.vec(sizes[1])?;
             let mut after = storage.vec(sizes[2])?;
             for &ordinal in &ordinals {
-                let tx = &records[ordinal];
+                let tx = records.header(ordinal);
                 if last(tx) < center {
                     left.push(ordinal);
                 } else if tx.begin > center {
@@ -62,7 +63,7 @@ impl Intervals {
             storage.release(ordinals)?;
             let mut ends = storage.vec(crossing.len())?;
             ends.extend_from_slice(&crossing);
-            ends.sort_unstable_by_key(|&i| (last(&records[i]), i));
+            ends.sort_unstable_by_key(|&i| (last(records.header(i)), i));
             let index = out.nodes.len();
             storage.push(
                 &mut out.nodes,
@@ -89,17 +90,21 @@ impl Intervals {
         Ok(out)
     }
 
-    fn matching<'a>(node: &'a Node, records: &[Transaction], time: u64) -> &'a [usize] {
+    fn matching<'a>(node: &'a Node, records: &LoadedGenerator, time: u64) -> &'a [usize] {
         if time < node.center {
-            &node.begins[..node.begins.partition_point(|&i| records[i].begin <= time)]
+            &node.begins[..node
+                .begins
+                .partition_point(|&i| records.header(i).begin <= time)]
         } else {
-            &node.ends[node.ends.partition_point(|&i| last(&records[i]) < time)..]
+            &node.ends[node
+                .ends
+                .partition_point(|&i| last(records.header(i)) < time)..]
         }
     }
 
     /// A deterministic order along the search path, resumable by rank without scanning overlaps.
     #[must_use]
-    pub fn page(&self, records: &[Transaction], time: u64, range: Range<usize>) -> Vec<usize> {
+    pub fn page(&self, records: &LoadedGenerator, time: u64, range: Range<usize>) -> Vec<usize> {
         let mut result = Vec::with_capacity(range.len().min(128));
         let (mut skip, mut remaining) = (range.start, range.len().min(128));
         let mut next = (!self.nodes.is_empty()).then_some(0);
@@ -125,7 +130,7 @@ impl Intervals {
     }
 
     #[must_use]
-    pub fn count(&self, records: &[Transaction], time: u64) -> usize {
+    pub fn count(&self, records: &LoadedGenerator, time: u64) -> usize {
         let mut count = 0;
         let mut next = (!self.nodes.is_empty()).then_some(0);
         while let Some(i) = next {
@@ -141,8 +146,11 @@ impl Intervals {
     }
 
     #[must_use]
-    pub fn rank(&self, records: &[Transaction], time: u64, ordinal: usize) -> Option<usize> {
-        let tx = records.get(ordinal)?;
+    pub fn rank(&self, records: &LoadedGenerator, time: u64, ordinal: usize) -> Option<usize> {
+        if ordinal >= records.len() {
+            return None;
+        }
+        let tx = records.header(ordinal);
         if tx.begin > time || last(tx) < time {
             return None;
         }
@@ -161,9 +169,9 @@ impl Intervals {
                     .binary_search_by_key(&(key, ordinal), |&i| {
                         (
                             if time < node.center {
-                                records[i].begin
+                                records.header(i).begin
                             } else {
-                                last(&records[i])
+                                last(records.header(i))
                             },
                             i,
                         )

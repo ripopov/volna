@@ -705,20 +705,19 @@ impl Driver {
             .doc
             .resident_rows(TraceId::A)
             .min_by_key(|g| g.generator().0)
-            .cloned()
         else {
             return "no record".into();
         };
-        let txs = generator.transactions();
-        if txs.is_empty() {
+        if generator.is_empty() {
             return "no record".into();
         }
-        let tx = &txs[self.rng.below(txs.len())];
+        let tx = generator.id(self.rng.below(generator.len()));
+        let track = a(generator.generator());
         let id = self.focused();
         self.send(Command::SelectTransaction {
             panel: id,
-            track: a(tx.generator),
-            id: tx.id,
+            track,
+            id: tx,
             cursor: None,
         });
         self.run(Command::ShowTransaction { from: id })
@@ -805,13 +804,7 @@ fn every_panel_kind_adopts_and_retires_through_restore_split_close_and_undo() {
         clicked: None,
     });
     let table = d.focused();
-    let id = d
-        .app
-        .doc
-        .resident_generator(a(track))
-        .unwrap()
-        .transactions()[0]
-        .id;
+    let id = d.app.doc.resident_generator(a(track)).unwrap().header(0).id;
     d.send(Command::SelectTransaction {
         panel: table,
         track: a(track),

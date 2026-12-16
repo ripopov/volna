@@ -4136,6 +4136,9 @@ fn stages_outside_owner_lifetimes_fit_paint_and_select_at_their_recorded_times()
     }
 }
 
+/// Set `VOLNA_PIPELINE_TRACE` and `VOLNA_PIPELINE_TRACK` to benchmark a specific
+/// generator. Run in isolation for meaningful process RSS and peak readings.
+/// Frame timings include viewport changes, layout and display list generation.
 #[test]
 #[ignore = "Manual half-million-row performance benchmark; requires substantial memory and time."]
 fn half_million_rows_load_lay_out_and_paint() {
@@ -4155,7 +4158,7 @@ fn half_million_rows_load_lay_out_and_paint() {
     let (path, stream_path) = if let Ok(p) = std::env::var("VOLNA_PIPELINE_TRACE") {
         (
             std::path::PathBuf::from(p),
-            std::env::var("VOLNA_PIPELINE_STREAM").expect("VOLNA_PIPELINE_STREAM"),
+            std::env::var("VOLNA_PIPELINE_STREAM").unwrap_or_default(),
         )
     } else {
         use vtr::{Status, Value};
@@ -4263,22 +4266,40 @@ fn half_million_rows_load_lay_out_and_paint() {
     }
     app.set_session(session.clone());
     complete_pending(&mut app);
-    let parts: Vec<&str> = stream_path.split('.').collect();
-    let stream = scope(session.as_ref(), &parts);
+    let command = if let Ok(path) = std::env::var("VOLNA_PIPELINE_TRACK") {
+        let track = session
+            .tracks()
+            .iter()
+            .find(|t| t.path.join(".") == path)
+            .expect("unknown track");
+        Command::OpenPipeline { track: a(track.id) }
+    } else {
+        let parts: Vec<&str> = stream_path.split('.').collect();
+        let stream = scope(session.as_ref(), &parts);
+        open_pipeline(
+            &app,
+            Member::Generator(
+                session
+                    .hierarchy()
+                    .scope(stream)
+                    .generators
+                    .iter()
+                    .next()
+                    .unwrap(),
+            ),
+        )
+    };
+    let budget = app
+        .doc
+        .session(TraceId::A)
+        .unwrap()
+        .memory_budget()
+        .unwrap();
+    let baseline = budget.used();
+    let rss_open = rss_mib();
     let opened = t0.elapsed().as_secs_f64();
     let t1 = Clock::now();
-    app.handle(open_pipeline(
-        &app,
-        Member::Generator(
-            session
-                .hierarchy()
-                .scope(stream)
-                .generators
-                .iter()
-                .next()
-                .unwrap(),
-        ),
-    ));
+    app.handle(command);
     complete_pending(&mut app);
     let loaded = t1.elapsed().as_secs_f64();
     let id = app.panels.focused_id();
@@ -4307,8 +4328,70 @@ fn half_million_rows_load_lay_out_and_paint() {
             set.get(0).unwrap().1.begin,
             set.get(rows - 1).unwrap().1.begin,
         );
-        (b + e) as f64 / 2.0
+        f64::midpoint(b as f64, e as f64)
     };
+    let span = (set.get(rows - 1).unwrap().1.end - set.get(0).unwrap().1.begin).max(1) as f64;
+    let peak = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))?
+                .split_whitespace()
+                .nth(1)?
+                .parse::<f64>()
+                .ok()
+        });
+    println!(
+        "pipeline RSS delta {:.1} MiB, budget delta {:.1} MiB, process peak {:?} MiB",
+        rss_mib() - rss_open,
+        (budget.used() - baseline) as f64 / 1_048_576.,
+        peak.map(|v| v / 1024.)
+    );
+    let mut seed = 42u64;
+    for action in ["jump", "scroll", "pan", "zoom out", "zoom in"] {
+        let mut samples = Vec::new();
+        for i in 0..200 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let row = match action {
+                "jump" => seed as usize % rows,
+                "scroll" => (rows / 2 + i * 3).min(rows - 1),
+                _ => rows / 2,
+            };
+            let fraction = match action {
+                "zoom out" => i as f64 / 199.,
+                "zoom in" => (199 - i) as f64 / 199.,
+                _ => 0.,
+            };
+            let scale = (rows as f64 / 32.).max(1.).powf(fraction);
+            let t = Clock::now();
+            let Rows::Ready(current) = app.panels.pipeline(id).unwrap().rows(&app.doc) else {
+                panic!()
+            };
+            let focus = if action == "scroll" { rows / 2 } else { row };
+            let step = span / rows as f64;
+            let center = current.get(focus).unwrap().1.begin as f64
+                + if action == "pan" { i as f64 * step } else { 0. };
+            let radius = step * 64. * scale;
+            app.doc
+                .shared
+                .viewport
+                .set(volna_core::wave::viewport::Viewport {
+                    start: center - radius,
+                    end: center + radius,
+                });
+            app.panels.pipeline_mut(id).unwrap().rows.set(RowView {
+                top: (row as f64 - 16. * scale).max(0.),
+                row_px: (18. / scale) as f32,
+            });
+            frame(&mut app, id, &theme);
+            samples.push(t.elapsed().as_secs_f64() * 1000.);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "{action} p50/p95/p99 {:.3}/{:.3}/{:.3} ms",
+            samples[99], samples[189], samples[197]
+        );
+    }
     for (what, window) in [
         ("whole trace", None),
         ("5000-cycle window", Some(10_000.0)),
@@ -5739,8 +5822,7 @@ fn selecting_table_pipeline_and_waveform_records_reveals_every_other_view() {
             layout.waves.left() + w.viewport(&app.doc).x_of(89.5, layout.wave_width_f64()) as f32;
         let generator = app.doc.resident_generator(a(track)).unwrap();
         let (ordinal, record) = generator
-            .transactions()
-            .iter()
+            .headers()
             .enumerate()
             .find(|(_, tx)| tx.begin == 89)
             .unwrap();
@@ -5948,8 +6030,7 @@ fn transaction_following_reveals_locally_without_cursor_or_viewport_links_and_re
         .doc
         .resident_generator(a(track))
         .unwrap()
-        .transactions()
-        .iter()
+        .headers()
         .find(|tx| tx.begin == 90)
         .unwrap()
         .id;
@@ -6000,8 +6081,7 @@ fn transaction_following_reveals_locally_without_cursor_or_viewport_links_and_re
         .doc
         .resident_generator(a(track))
         .unwrap()
-        .transactions()
-        .iter()
+        .headers()
         .find(|tx| tx.begin == 20)
         .unwrap()
         .id;
@@ -6853,7 +6933,7 @@ fn waveform_transaction_context_menu_opens_selected_transaction_in_table_and_pip
     // Pick a point inside the first transaction on the lane.
     let (target_id, tx_mid_x, row_mid_y) = {
         let generator = app.doc.resident_generator(track).unwrap();
-        let tx = generator.transactions().first().expect("first transaction");
+        let tx = generator.headers().next().expect("first transaction");
         let model = app.panels.waves(waves).unwrap();
         let layout = model.last_layout();
         let (top, _) = layout.entry_span(0).unwrap();

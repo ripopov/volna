@@ -542,10 +542,6 @@ impl LoadedGenerator {
             .shared_reservation = Some(reservation);
     }
 
-    pub(super) fn index_storage(&self) -> u64 {
-        self.storage_bytes(self.rows.index_bytes())
-    }
-
     fn storage_bytes(&self, rows: u64) -> u64 {
         rows.saturating_add(
             (self.max_end.capacity() as u64).saturating_mul(std::mem::size_of::<u64>() as u64),

@@ -1,7 +1,10 @@
 //! Local pipeline projection. Owner labels and stage geometry are sufficient
 //! for navigation. Tables and inspectors request their own detail projections.
 
+mod owners;
 use anyhow::{Context, Result};
+pub use owners::Header;
+use owners::Owners;
 use rayon::prelude::*;
 use std::{
     collections::HashMap,
@@ -13,7 +16,7 @@ use std::{
 };
 
 use super::{
-    loaded_tracks::{LoadBudget, LoadedGenerator, TransactionLocation},
+    loaded_tracks::LoadBudget,
     transactions::{
         AttributeValue, DEFAULT_LANE, TrackRef, Transaction, TransactionAttribute,
         TransactionAttributes, TransactionRef, TransactionStage,
@@ -21,7 +24,7 @@ use super::{
     vtr_source::{LocalReader, ProjectionRequest},
     vtr_values::record_label,
 };
-use crate::remote::memory::MemoryBudget;
+use crate::remote::memory::{MemoryBudget, Reservation};
 
 const ROWS_PER_GROUP: usize = 128;
 
@@ -35,15 +38,20 @@ struct Shape {
     end: Option<u64>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 struct StageInstance {
     shape: u32,
-    id_low: u32,
+    id_delta: u32,
 }
 
 #[derive(Debug, Default)]
-pub struct StageGeometry {
-    ranges: Vec<Range<u32>>,
+pub struct PipelineSource {
+    track: u32,
+    owners: Owners,
+    labels: Vec<TransactionAttributes>,
+    parents: HashMap<TransactionRef, TransactionRef>,
+    children: HashMap<TransactionRef, Vec<TransactionRef>>,
+    reservation: Option<crate::remote::memory::Reservation>,
     shapes: Vec<TransactionStage>,
     instances: Vec<StageInstance>,
     stage_bounds: Vec<(u64, u64)>,
@@ -51,30 +59,87 @@ pub struct StageGeometry {
     exceeds_owner: bool,
 }
 
-impl StageGeometry {
-    fn id(&self, instance: &StageInstance) -> u64 {
-        self.shapes[instance.shape as usize].id.0 | u64::from(instance.id_low)
+impl PipelineSource {
+    #[must_use]
+    pub fn generator(&self) -> TrackRef {
+        TrackRef(self.track)
+    }
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.owners.len()
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    #[must_use]
+    pub fn header(&self, i: usize) -> Header {
+        self.owners.header(i)
+    }
+    pub fn children(&self, id: TransactionRef) -> &[TransactionRef] {
+        self.children.get(&id).map_or(&[], Vec::as_slice)
+    }
+    #[must_use]
+    pub fn parent(&self, id: TransactionRef) -> Option<TransactionRef> {
+        self.parents.get(&id).copied()
+    }
+    pub fn visit_window(
+        &self,
+        start: u64,
+        end: u64,
+        visit: impl FnMut(usize, Header) -> bool,
+    ) -> bool {
+        self.owners.visit(start, end, visit)
+    }
+    #[must_use]
+    pub fn record(&self, i: usize) -> Transaction {
+        let h = self.header(i);
+        let d = self.owners.description(i);
+        Transaction {
+            generator: self.generator(),
+            id: h.id,
+            begin: h.begin,
+            end: h.end,
+            status: h.status,
+            kind: d.kind,
+            parent: self.parent(h.id),
+            attributes: self.labels[d.label as usize].clone(),
+            events: vec![],
+            stages: vec![],
+        }
+    }
+    fn range(&self, i: usize) -> Range<u32> {
+        self.owners.description(i).stages.clone()
+    }
+
+    fn id(&self, owner: TransactionRef, instance: StageInstance) -> u64 {
+        self.shapes[instance.shape as usize].id.0
+            | u64::from((owner.0 as u32).wrapping_add(instance.id_delta))
     }
 
     /// The owner index handles ordinary IDs. For stage IDs, prune groups
     /// before inspecting their compact instances instead of indexing every stage twice.
     #[must_use]
-    pub fn activity_ordinal(&self, owners: &LoadedGenerator, id: TransactionRef) -> Option<usize> {
+    pub fn transaction_ordinal(&self, id: TransactionRef) -> Option<usize> {
+        if let Some(i) = self.owners.ordinal(id) {
+            return Some(i);
+        }
         if let Ok(i) = self
             .event_owners
             .binary_search_by_key(&id.0, |event| event.0)
         {
-            return owners.transaction_ordinal(self.event_owners[i].1);
+            return self.owners.ordinal(self.event_owners[i].1);
         }
         for (group, &(min, max)) in self.stage_bounds.iter().enumerate() {
             if !(min..=max).contains(&id.0) {
                 continue;
             }
             let start = group * ROWS_PER_GROUP;
-            for row in start..(start + ROWS_PER_GROUP).min(self.ranges.len()) {
-                if self.ranges[row]
-                    .clone()
-                    .any(|i| self.id(&self.instances[i as usize]) == id.0)
+            for row in start..(start + ROWS_PER_GROUP).min(self.len()) {
+                let owner = self.header(row).id;
+                if self
+                    .range(row)
+                    .any(|i| self.id(owner, self.instances[i as usize]) == id.0)
                 {
                     return Some(row);
                 }
@@ -88,17 +153,27 @@ impl StageGeometry {
         self.exceeds_owner
     }
 
-    pub fn templates(&self, ordinal: usize) -> impl ExactSizeIterator<Item = &TransactionStage> {
-        self.ranges[ordinal]
-            .clone()
+    pub fn stage_sequences(
+        &self,
+    ) -> impl Iterator<Item = (u64, impl Iterator<Item = &TransactionStage>)> {
+        self.owners.sequences().map(|(count, range)| {
+            (
+                count,
+                range.map(|i| &self.shapes[self.instances[i as usize].shape as usize]),
+            )
+        })
+    }
+
+    fn templates(&self, ordinal: usize) -> impl ExactSizeIterator<Item = &TransactionStage> {
+        self.range(ordinal)
             .map(|i| &self.shapes[self.instances[i as usize].shape as usize])
     }
 
     pub fn timings(
         &self,
         ordinal: usize,
-        start: u64,
     ) -> impl ExactSizeIterator<Item = (&TransactionStage, u64, Option<u64>)> {
+        let start = self.header(ordinal).begin;
         self.templates(ordinal).map(move |template| {
             // Stages can precede their owner. Modular deltas preserve the entire tick range.
             let begin = start.wrapping_add(template.begin);
@@ -107,19 +182,93 @@ impl StageGeometry {
         })
     }
 
-    pub fn stages(
-        &self,
-        ordinal: usize,
-        start: u64,
-    ) -> impl ExactSizeIterator<Item = TransactionStage> + '_ {
-        self.timings(ordinal, start)
-            .zip(self.ranges[ordinal].clone())
+    pub fn stages(&self, ordinal: usize) -> impl ExactSizeIterator<Item = TransactionStage> + '_ {
+        let owner = self.header(ordinal).id;
+        self.timings(ordinal)
+            .zip(self.range(ordinal))
             .map(move |((template, begin, end), i)| TransactionStage {
-                id: TransactionRef(self.id(&self.instances[i as usize])),
+                id: TransactionRef(self.id(owner, self.instances[i as usize])),
                 begin,
                 end,
                 ..template.clone()
             })
+    }
+}
+
+// Grow admission with allocated capacity. Temporary buffers share the viewer
+// budget but do not count towards the final generator's object limit.
+fn reserve<T>(
+    data: &mut Vec<T>,
+    additional: usize,
+    charge: impl FnOnce(u64) -> Result<()>,
+) -> Result<()> {
+    let required = data
+        .len()
+        .checked_add(additional)
+        .context("pipeline size overflow")?;
+    if required > data.capacity() {
+        let next = required.max(data.capacity().saturating_mul(2));
+        charge(((next - data.capacity()) as u64).saturating_mul(size_of::<T>() as u64))?;
+        data.try_reserve_exact(next - data.len())?;
+    }
+    Ok(())
+}
+
+struct Workspace(Option<Reservation>);
+
+impl Workspace {
+    fn charge(&mut self, bytes: u64) -> Result<()> {
+        if let Some(r) = &mut self.0 {
+            r.grow(bytes)?;
+        }
+        Ok(())
+    }
+}
+
+// A single collision between frequent patterns can otherwise duplicate millions
+// of rows. Bound both the number of probes and the memory used on unique traces.
+fn cache_slot<T>(slots: &mut [T], hash: u64, accept: impl Fn(&T) -> bool) -> &mut T {
+    let first = hash as usize % slots.len();
+    let index = (first..(first + 8).min(slots.len()))
+        .find(|&i| accept(&slots[i]))
+        .unwrap_or(first);
+    &mut slots[index]
+}
+
+struct Sequences {
+    hash: std::hash::RandomState,
+    recent: Vec<Range<u32>>,
+}
+
+impl Sequences {
+    fn new(rows: usize) -> Self {
+        Self {
+            hash: Default::default(),
+            recent: vec![0..0; rows.clamp(1, 1 << 17)],
+        }
+    }
+
+    fn intern(
+        &mut self,
+        data: &mut Vec<StageInstance>,
+        row: &[StageInstance],
+        charge: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<Range<u32>> {
+        use std::hash::BuildHasher;
+        if row.is_empty() {
+            return Ok(0..0);
+        }
+        let slot = cache_slot(&mut self.recent, self.hash.hash_one(row), |r| {
+            r.is_empty() || &data[r.start as usize..r.end as usize] == row
+        });
+        if &data[slot.start as usize..slot.end as usize] != row {
+            let start = data.len();
+            reserve(data, row.len(), charge)?;
+            data.extend_from_slice(row);
+            *slot =
+                start as u32..u32::try_from(data.len()).context("too many stages in pipeline")?;
+        }
+        Ok(slot.clone())
     }
 }
 
@@ -130,8 +279,10 @@ struct PendingOwner {
     status: vtr::Status,
     kind: vtr::SpanKind,
     parent: Option<TransactionRef>,
-    attributes: TransactionAttributes,
-    stages: Vec<StageInstance>,
+    label: u32,
+    stages: Range<u32>,
+    has_children: bool,
+    located: Option<std::num::NonZeroU32>,
 }
 
 struct Builder<'a> {
@@ -139,11 +290,17 @@ struct Builder<'a> {
     request: &'a ProjectionRequest,
     scale: u64,
     budget: LoadBudget,
-    geometry: StageGeometry,
+    workspace: Workspace,
+    geometry: PipelineSource,
     shapes: HashMap<Shape, u32>,
-    labels: HashMap<Option<String>, TransactionAttributes>,
+    labels: HashMap<Option<String>, u32>,
     rows: Vec<PendingOwner>,
-    has_located: bool,
+    located_owners: usize,
+    embedded: Vec<StageInstance>,
+    pending: Option<Sequences>,
+    sequences: Sequences,
+    buffer: Vec<StageInstance>,
+    located: Vec<(StageInstance, Option<std::num::NonZeroU32>)>,
 }
 
 impl<'a> Builder<'a> {
@@ -154,16 +311,35 @@ impl<'a> Builder<'a> {
         budget: Option<&MemoryBudget>,
     ) -> Result<Self> {
         request.check_active()?;
+        let slots = reader
+            .transaction_blocks(request.track.0)
+            .map(|b| b.estimated_rows().min(1 << 17) as usize)
+            .fold(0, usize::saturating_add)
+            .clamp(1, 1 << 17);
+        let workspace = Workspace(
+            budget
+                .map(|b| b.reserve((slots * size_of::<Range<u32>>()) as u64))
+                .transpose()?,
+        );
         Ok(Self {
+            workspace,
             reader,
             request,
             scale,
             budget: LoadBudget::new(budget, None)?,
-            geometry: StageGeometry::default(),
+            geometry: PipelineSource {
+                track: request.track.0,
+                ..Default::default()
+            },
             shapes: HashMap::new(),
             labels: HashMap::new(),
             rows: Vec::new(),
-            has_located: false,
+            located_owners: 0,
+            embedded: Vec::new(),
+            pending: None,
+            sequences: Sequences::new(slots),
+            buffer: Vec::new(),
+            located: Vec::new(),
         })
     }
 
@@ -202,18 +378,34 @@ impl<'a> Builder<'a> {
         Ok(code)
     }
 
+    fn store_stages(
+        geometry: &mut PipelineSource,
+        sequences: &mut Sequences,
+        budget: &mut LoadBudget,
+        row: &mut [StageInstance],
+        begin: u64,
+        owner: TransactionRef,
+    ) -> Result<Range<u32>> {
+        row.sort_unstable_by_key(|instance| {
+            let shape = &geometry.shapes[instance.shape as usize];
+            (
+                begin.wrapping_add(shape.begin),
+                geometry.id(owner, *instance),
+            )
+        });
+        sequences.intern(&mut geometry.instances, row, |bytes| budget.charge(bytes))
+    }
+
     fn push(&mut self, record: &vtr::Record) -> Result<()> {
         self.request.check_active()?;
-        // The final transaction and index cover the smaller pending owner.
-        // Reserve overlapping buffers separately when packing the sorted rows.
-        self.budget.charge(
-            (size_of::<Transaction>()
-                + size_of::<Range<u32>>()
-                + 2 * size_of::<(TransactionRef, usize, TrackRef)>()
-                + record.events().len() * size_of::<(u64, TransactionRef)>()
-                + record.stages().len() * size_of::<StageInstance>()) as u64,
+        reserve(&mut self.rows, 1, |bytes| self.workspace.charge(bytes))?;
+        reserve(
+            &mut self.geometry.event_owners,
+            record.events().len(),
+            |bytes| self.budget.charge(bytes),
         )?;
-        self.has_located |= !record.child_blocks().is_empty();
+        let has_children = !record.child_blocks().is_empty();
+        self.located_owners += usize::from(has_children);
         self.geometry.event_owners.extend(
             record
                 .events()
@@ -228,10 +420,10 @@ impl<'a> Builder<'a> {
             record.payload(),
             &mut budget,
         )?;
-        let attributes = if let Some(attrs) = self.labels.get(&label) {
+        let label = if let Some(&code) = self.labels.get(&label) {
             drop(label);
             budget.settle(0)?;
-            attrs.clone()
+            code
         } else {
             budget.settle(
                 (size_of::<TransactionAttribute>() + 96 + label.as_ref().map_or(0, |s| s.len() * 2))
@@ -245,10 +437,15 @@ impl<'a> Builder<'a> {
                 })
                 .collect::<Vec<_>>()
                 .into();
-            self.labels.insert(label, attrs.clone());
-            attrs
+            let code = u32::try_from(self.labels.len())?;
+            self.labels.insert(label, code);
+            self.geometry.labels.push(attrs);
+            code
         };
-        let mut stages = Vec::with_capacity(record.stages().len());
+        self.buffer.clear();
+        reserve(&mut self.buffer, record.stages().len(), |bytes| {
+            self.workspace.charge(bytes)
+        })?;
         for stage in record.stages() {
             let begin = self.time(stage.begin)?;
             let code = self.shape(Shape {
@@ -262,11 +459,35 @@ impl<'a> Builder<'a> {
                     .map(|end| self.time(end).map(|t| t.wrapping_sub(start)))
                     .transpose()?,
             })?;
-            stages.push(StageInstance {
+            self.buffer.push(StageInstance {
                 shape: code,
-                id_low: stage.id as u32,
+                id_delta: stage.id.wrapping_sub(record.id()) as u32,
             });
         }
+        // Owners with resource stages need a single ordering across both sources.
+        let stages = if has_children && !self.buffer.is_empty() {
+            if self.pending.is_none() {
+                let slots = self.sequences.recent.len();
+                self.workspace
+                    .charge((slots * size_of::<Range<u32>>()) as u64)?;
+                self.pending = Some(Sequences::new(slots));
+            }
+            self.pending
+                .as_mut()
+                .unwrap()
+                .intern(&mut self.embedded, &self.buffer, |bytes| {
+                    self.workspace.charge(bytes)
+                })?
+        } else {
+            Self::store_stages(
+                &mut self.geometry,
+                &mut self.sequences,
+                &mut self.budget,
+                &mut self.buffer,
+                start,
+                TransactionRef(record.id()),
+            )?
+        };
         self.rows.push(PendingOwner {
             id: TransactionRef(record.id()),
             begin: start,
@@ -274,8 +495,10 @@ impl<'a> Builder<'a> {
             status: record.status(),
             kind: record.span_kind(),
             parent: record.parent().map(TransactionRef),
-            attributes,
+            label,
             stages,
+            has_children,
+            located: None,
         });
         Ok(())
     }
@@ -284,7 +507,7 @@ impl<'a> Builder<'a> {
         self.request.check_active()?;
         let source = stage.generator().context("missing stage source")?;
         let start = self.rows[row].begin;
-        self.budget.charge(size_of::<StageInstance>() as u64)?;
+        reserve(&mut self.located, 1, |bytes| self.workspace.charge(bytes))?;
         let shape = self.shape(Shape {
             id_high: (stage.id() >> 32) as u32,
             name: self.reader.node(vtr::NodeId(source))?.name,
@@ -293,38 +516,62 @@ impl<'a> Builder<'a> {
             begin: self.time(stage.begin())?.wrapping_sub(start),
             end: Some(self.time(stage.end())?.wrapping_sub(start)),
         })?;
-        self.rows[row].stages.push(StageInstance {
-            shape,
-            id_low: stage.id() as u32,
-        });
+        let owner = self.rows[row].id;
+        self.located.push((
+            StageInstance {
+                shape,
+                id_delta: stage.id().wrapping_sub(owner.0) as u32,
+            },
+            self.rows[row].located,
+        ));
+        self.rows[row].located = std::num::NonZeroU32::new(u32::try_from(self.located.len())?);
         Ok(())
     }
 
     fn pack(&mut self, budget: Option<&MemoryBudget>) -> Result<()> {
         let geometry = &mut self.geometry;
-        let count = self.rows.iter().map(|row| row.stages.len()).sum::<usize>();
-        u32::try_from(count).context("too many stages in pipeline")?;
+        let count = u32::try_from(self.rows.len())? as usize;
+        let slots = count.clamp(1, 1 << 18);
         let _scratch = budget
-            .map(|b| b.reserve((count * size_of::<StageInstance>()) as u64))
+            .map(|b| b.reserve(((count + slots) * size_of::<u32>()) as u64))
             .transpose()?;
-        geometry.instances.try_reserve_exact(count)?;
-        geometry.ranges.try_reserve_exact(self.rows.len())?;
+        let mut codes = Vec::with_capacity(count);
+        let mut descriptions = vec![u32::MAX; slots];
         geometry
             .event_owners
             .par_sort_unstable_by_key(|event| event.0);
         geometry.event_owners.shrink_to_fit();
         for owner in &mut self.rows {
-            let mut row = std::mem::take(&mut owner.stages);
-            let first = geometry.instances.len() as u32;
-            row.sort_unstable_by_key(|instance| {
-                let shape = &geometry.shapes[instance.shape as usize];
-                (owner.begin.wrapping_add(shape.begin), geometry.id(instance))
-            });
-            if geometry.ranges.len().is_multiple_of(ROWS_PER_GROUP) {
+            if owner.has_children {
+                self.buffer.clear();
+                reserve(&mut self.buffer, owner.stages.len(), |bytes| {
+                    self.workspace.charge(bytes)
+                })?;
+                self.buffer.extend_from_slice(
+                    &self.embedded[owner.stages.start as usize..owner.stages.end as usize],
+                );
+                let mut next = owner.located;
+                while let Some(index) = next {
+                    let (stage, prev) = self.located[index.get() as usize - 1];
+                    reserve(&mut self.buffer, 1, |bytes| self.workspace.charge(bytes))?;
+                    self.buffer.push(stage);
+                    next = prev;
+                }
+                owner.stages = Self::store_stages(
+                    geometry,
+                    &mut self.sequences,
+                    &mut self.budget,
+                    &mut self.buffer,
+                    owner.begin,
+                    owner.id,
+                )?;
+            }
+            let row = &geometry.instances[owner.stages.start as usize..owner.stages.end as usize];
+            if codes.len().is_multiple_of(ROWS_PER_GROUP) {
                 geometry.stage_bounds.push((u64::MAX, 0));
             }
-            for instance in &row {
-                let id = geometry.id(instance);
+            for instance in row {
+                let id = geometry.id(owner.id, *instance);
                 let bounds = geometry.stage_bounds.last_mut().expect("group started");
                 bounds.0 = bounds.0.min(id);
                 bounds.1 = bounds.1.max(id);
@@ -334,58 +581,44 @@ impl<'a> Builder<'a> {
                         .end
                         .is_some_and(|delta| owner.begin.wrapping_add(delta) > owner.end);
             }
-            geometry.instances.extend(row);
-            geometry.ranges.push(first..geometry.instances.len() as u32);
+            codes.push(
+                geometry
+                    .owners
+                    .intern(owner, &mut descriptions, &mut self.budget)?,
+            );
+            if let Some(parent) = owner.parent {
+                self.budget.charge(
+                    (2 * size_of::<(TransactionRef, TransactionRef)>()
+                        + if geometry.children.contains_key(&parent) {
+                            2 * size_of::<TransactionRef>()
+                        } else {
+                            2 * size_of::<(TransactionRef, Vec<TransactionRef>)>()
+                                + 4 * size_of::<TransactionRef>()
+                        }) as u64,
+                )?;
+                geometry.parents.insert(owner.id, parent);
+                geometry.children.entry(parent).or_default().push(owner.id);
+            }
         }
+        geometry
+            .owners
+            .build(&self.rows, &codes, &mut self.budget)?;
+        geometry.instances.shrink_to_fit();
         Ok(())
     }
 
-    fn finish(mut self, budget: Option<&MemoryBudget>) -> Result<(LoadedGenerator, StageGeometry)> {
+    fn finish(mut self, budget: Option<&MemoryBudget>) -> Result<PipelineSource> {
         self.request.check_active()?;
         self.rows
             .par_sort_unstable_by_key(|tx| (tx.begin, tx.end, tx.id.0));
+        drop(self.pending.take());
         self.pack(budget)?;
-        let scratch = budget
-            .map(|b| b.reserve((self.rows.capacity() * size_of::<PendingOwner>()) as u64))
-            .transpose()?;
-        let transactions: Vec<_> = self
-            .rows
-            .into_iter()
-            .map(|row| Transaction {
-                generator: self.request.track,
-                id: row.id,
-                begin: row.begin,
-                end: row.end,
-                status: row.status,
-                kind: row.kind,
-                parent: row.parent,
-                attributes: row.attributes,
-                events: vec![],
-                stages: vec![],
-            })
-            .collect();
-        drop(scratch);
-        let parents = transactions
-            .iter()
-            .filter_map(|tx| {
-                tx.parent.map(|id| {
-                    (
-                        tx.id,
-                        TransactionLocation {
-                            transaction: id,
-                            generator: None,
-                        },
-                    )
-                })
-            })
-            .collect();
-        let mut generator = LoadedGenerator::new(
-            self.request.track,
-            transactions,
-            parents,
-            vec![],
-            HashMap::new(),
-        )?;
+        drop(self.embedded);
+        drop(self.located);
+        drop(self.sequences);
+        drop(self.rows);
+        drop(self.buffer);
+        drop(self.workspace);
         self.request.check_active()?;
         self.geometry.shapes.shrink_to_fit();
         let labels = self
@@ -406,19 +639,22 @@ impl<'a> Builder<'a> {
             + self.geometry.stage_bounds.capacity() * size_of::<(u64, u64)>()
             + self.geometry.event_owners.capacity() * size_of::<(u64, TransactionRef)>()
             + self.geometry.shapes.capacity() * size_of::<TransactionStage>()
-            + self.geometry.ranges.capacity() * size_of::<Range<u32>>()
+            + self.geometry.owners.bytes()
+            + self.geometry.labels.capacity() * size_of::<TransactionAttributes>()
+            + self.geometry.parents.capacity() * size_of::<(TransactionRef, TransactionRef)>()
+            + self.geometry.children.capacity()
+                * size_of::<(TransactionRef, Vec<TransactionRef>)>()
+            + self
+                .geometry
+                .children
+                .values()
+                .map(|v| v.capacity() * size_of::<TransactionRef>())
+                .sum::<usize>()
             + self.geometry.instances.capacity() * size_of::<StageInstance>();
-        if let Some(r) = self
-            .budget
-            .finish(generator.index_storage().saturating_add(storage as u64))?
-        {
-            generator.set_reservation(r)?;
-        }
-        Ok((generator, self.geometry))
+        self.geometry.reservation = self.budget.finish(storage as u64)?;
+        Ok(self.geometry)
     }
 }
-
-pub type PipelineSource = (LoadedGenerator, StageGeometry);
 
 // Each source can fail admission independently, even when panels share a scan.
 fn read_owners<'a>(
@@ -499,10 +735,13 @@ fn read_stages(
 ) -> Result<()> {
     let sources = builders.iter().enumerate().filter_map(|(i, slot)| {
         let b = slot.as_ref().ok()?;
-        b.has_located.then_some((i, b))
+        (b.located_owners != 0).then_some((i, b))
     });
     let mut pending = sources.clone().count();
-    let count = sources.clone().map(|(_, b)| b.rows.len()).sum::<usize>();
+    let count = sources
+        .clone()
+        .map(|(_, b)| b.located_owners)
+        .sum::<usize>();
     if count == 0 {
         return Ok(());
     }
@@ -519,6 +758,7 @@ fn read_stages(
                 .rows
                 .iter()
                 .enumerate()
+                .filter(|(_, tx)| tx.has_children)
                 .map(|(i, tx)| (tx.id.0, (source, i as u32))),
         );
     }

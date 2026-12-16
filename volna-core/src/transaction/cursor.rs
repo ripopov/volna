@@ -73,12 +73,12 @@ impl CursorRecords {
 
     #[must_use]
     pub fn page(&self, range: Range<usize>) -> Vec<CursorRecord> {
-        let records = self.index.source().transactions();
+        let records = self.index.source();
         self.index
             .active_page(self.time, range)
             .into_iter()
             .map(|i| {
-                let tx = &records[i];
+                let tx = &*records.record(i);
                 let label = crate::pipeline::PipelineModel::label(tx);
                 CursorRecord {
                     id: tx.id,

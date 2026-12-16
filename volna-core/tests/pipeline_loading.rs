@@ -14,7 +14,7 @@ use volna_core::{
 use volna_trace::{OpenSpec, data::transactions::TrackRef, remote::memory::MemoryBudget};
 use vtr::{Recorder, SourceOptions, Status, Writer};
 
-fn recording() -> (App, Traced<TrackRef>, MemoryBudget) {
+fn recording() -> (App, Traced<TrackRef>, MemoryBudget, u64) {
     let file = tempfile::Builder::new().suffix(".vtr").tempfile().unwrap();
     let mut writer = Writer::create(file.path()).unwrap();
     let work = writer
@@ -22,13 +22,14 @@ fn recording() -> (App, Traced<TrackRef>, MemoryBudget) {
         .unwrap();
     let fetch = writer.intern("fetch").unwrap();
     let run = writer.intern("run").unwrap();
+    let mut last_run = 0;
     for i in 0..20_000 {
         let start = 10 * i;
         let tx = writer.begin_at(work, start, &(), None).unwrap();
         writer
             .embedded_stage(tx.owner(), start, fetch, 0, Some(start + 1), vec![])
             .unwrap();
-        writer
+        last_run = writer
             .embedded_stage(tx.owner(), start + 1, run, 0, Some(start + 5), vec![])
             .unwrap();
         writer.end_at(tx, start + 5, Status::Ok).unwrap();
@@ -48,7 +49,7 @@ fn recording() -> (App, Traced<TrackRef>, MemoryBudget) {
         .unwrap()
         .memory_budget()
         .unwrap();
-    (app, track, budget)
+    (app, track, budget, last_run)
 }
 
 fn frame(app: &mut App, panel: PanelId) {
@@ -63,8 +64,29 @@ fn frame(app: &mut App, panel: PanelId) {
 }
 
 #[test]
+fn jumping_to_the_last_repeated_stage_selects_its_own_instruction() {
+    let (mut app, track, _, last_run) = recording();
+    app.handle(Command::OpenPipeline { track });
+    let panel = app.panels.focused_id();
+    complete_pending(&mut app);
+    frame(&mut app, panel);
+    let volna_core::pipeline::Rows::Ready(rows) =
+        app.panels.pipeline(panel).unwrap().rows(&app.doc)
+    else {
+        panic!("pipeline failed to load")
+    };
+    let id = volna_trace::data::transactions::TransactionRef(last_run);
+    let row = rows.row_of(track.trace, track.item, id).unwrap();
+    assert_eq!(row, 19_999);
+    let (_, tx) = rows.get(row).unwrap();
+    let run = tx.stages.iter().find(|stage| stage.id == id).unwrap();
+    assert_eq!(run.name, "run");
+    assert_eq!((run.begin, run.end), (199_991, Some(199_995)));
+}
+
+#[test]
 fn pipeline_that_fits_the_object_limit_can_use_temporary_workspace() {
-    let (mut app, track, budget) = recording();
+    let (mut app, track, budget, _) = recording();
     budget.set_object_limit(5 << 20);
     app.handle(Command::OpenPipeline { track });
     let panel = app.panels.focused_id();
@@ -78,7 +100,7 @@ fn pipeline_that_fits_the_object_limit_can_use_temporary_workspace() {
 
 #[test]
 fn closing_and_reopening_a_pipeline_leaves_the_budget_for_the_new_panel() {
-    let (mut app, track, budget) = recording();
+    let (mut app, track, budget, _) = recording();
     app.handle(Command::OpenPipeline { track });
     let old = app.panels.focused_id();
     let dispatched = app.take_requests();
@@ -108,7 +130,7 @@ fn closing_and_reopening_a_pipeline_leaves_the_budget_for_the_new_panel() {
 
 #[test]
 fn filtered_overview_recovers_when_either_memory_limit_is_raised() {
-    let (mut app, track, budget) = recording();
+    let (mut app, track, budget, _) = recording();
     app.handle(Command::OpenPipeline { track });
     let panel = app.panels.focused_id();
     app.panels.pipeline_mut(panel).unwrap().occupancy.visible = false;
@@ -167,7 +189,7 @@ fn filtered_overview_recovers_when_either_memory_limit_is_raised() {
 
 #[test]
 fn show_in_pipeline_reveals_the_pin_after_sorting_unless_the_user_has_panned() {
-    let (mut app, track, _) = recording();
+    let (mut app, track, _, _) = recording();
     app.handle(Command::OpenPipeline { track });
     let panel = app.panels.focused_id();
     complete_pending(&mut app);
@@ -241,4 +263,66 @@ fn show_in_pipeline_reveals_the_pin_after_sorting_unless_the_user_has_panned() {
             assert!(model.last_layout().row_range.contains(&7));
         }
     }
+}
+
+#[test]
+fn resource_stage_jump_crosses_a_long_gap_and_disambiguates_simultaneous_owners() {
+    use volna_trace::data::transactions::TransactionRef;
+    let file = tempfile::Builder::new().suffix(".vtr").tempfile().unwrap();
+    let mut writer = Writer::create(file.path()).unwrap();
+    let jobs = writer
+        .transactions::<()>(SourceOptions::new("jobs", None), "JOB")
+        .unwrap();
+    let resource = writer
+        .stages::<()>(SourceOptions::new("port", None))
+        .unwrap();
+    let mut last = None;
+    for i in 0..80 {
+        let start = if i < 40 {
+            i * 10
+        } else {
+            (1u64 << 40) + i * 10
+        };
+        let long = writer.begin_at(jobs, start, &(), None).unwrap();
+        let short = writer
+            .begin_at(jobs, start, &(), Some(long.owner()))
+            .unwrap();
+        writer.end_at(short, start + 1, Status::Ok).unwrap();
+        let stage = writer
+            .begin_stage_at(resource, long.owner(), start + 2, &())
+            .unwrap();
+        writer.end_stage_at(stage, start + 4).unwrap();
+        writer.end_at(long, start + 5, Status::Aborted).unwrap();
+        last = Some((long.id(), short.id(), stage.id()));
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    let mut app = App::new();
+    app.set_session(OpenSpec::Path(file.path().into()).open().unwrap());
+    complete_pending(&mut app);
+    let track = a(TrackRef(jobs.id()));
+    app.handle(Command::OpenPipeline { track });
+    let panel = app.panels.focused_id();
+    complete_pending(&mut app);
+    frame(&mut app, panel);
+    let volna_core::pipeline::Rows::Ready(rows) =
+        app.panels.pipeline(panel).unwrap().rows(&app.doc)
+    else {
+        panic!("pipeline failed to load")
+    };
+    let (long, short, stage) = last.unwrap();
+    let locate = |id| rows.row_of(track.trace, track.item, TransactionRef(id));
+    assert_eq!(locate(short), Some(158));
+    assert_eq!(locate(stage), Some(159));
+    let (_, owner) = rows.get(159).unwrap();
+    assert_eq!(owner.id, TransactionRef(long));
+    assert_eq!(owner.status, Status::Aborted);
+    assert_eq!(rows.get(158).unwrap().1.parent, Some(owner.id));
+    let visit = &owner.stages[0];
+    assert_eq!(visit.id, TransactionRef(stage));
+    assert_eq!(visit.generator, Some(TrackRef(resource.id())));
+    assert_eq!(
+        (visit.begin, visit.end),
+        ((1u64 << 40) + 792, Some((1u64 << 40) + 794))
+    );
 }

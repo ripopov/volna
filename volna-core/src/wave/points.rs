@@ -153,7 +153,7 @@ mod tests {
             .collect();
         let loaded =
             LoadedGenerator::new(TrackRef(1), records, Default::default(), vec![]).unwrap();
-        let records = loaded.transactions();
+        let records = loaded.full().unwrap().transactions();
         let index = loaded.points().unwrap();
         assert_eq!(loaded.depth(), 1);
         for width in [80.0, 360.0, 1000.0] {
@@ -215,7 +215,7 @@ mod tests {
         let records = (0..1000).map(|i| record(i, i * 3, "log")).collect();
         let loaded =
             LoadedGenerator::new(TrackRef(1), records, Default::default(), vec![]).unwrap();
-        let records = loaded.transactions();
+        let records = loaded.full().unwrap().transactions();
         let index = loaded.points().unwrap();
         for width in [80.0, 360.0, 1000.0] {
             for height in [24.0, 104.0, 160.0] {
@@ -304,7 +304,7 @@ mod tests {
         .unwrap();
         let area = Rect::from_xywh(10.0, 0.0, 1000.0, 160.0);
         let groups = layout(
-            loaded.transactions(),
+            loaded.full().unwrap().transactions(),
             loaded.points().unwrap(),
             Viewport {
                 start: 50.0,
@@ -319,7 +319,7 @@ mod tests {
         assert!(group.anchor < area.left());
         assert!(group.rect.left() < area.left());
         let groups = layout(
-            loaded.transactions(),
+            loaded.full().unwrap().transactions(),
             loaded.points().unwrap(),
             Viewport {
                 start: (u64::MAX - 8191) as f64,
@@ -350,11 +350,11 @@ mod tests {
         let index = loaded.points().unwrap();
         assert_eq!(index.kind, PointKind::Event);
         assert_eq!(
-            index.kind.label(&loaded.transactions()[0]),
+            index.kind.label(&loaded.full().unwrap().transactions()[0]),
             Some(&AttributeValue::Text("interrupt".into()))
         );
         let groups = layout(
-            loaded.transactions(),
+            loaded.full().unwrap().transactions(),
             index,
             Viewport {
                 start: base as f64,

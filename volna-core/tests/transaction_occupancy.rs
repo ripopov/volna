@@ -42,7 +42,7 @@ fn binned_activity_matches_lifetimes_errors_and_points_at_fractional_boundaries(
             })
             .collect(),
     );
-    let records = index.source().transactions();
+    let records = index.source().full().unwrap().transactions();
     for (start, end) in [
         (-10.5f64, 750.0f64),
         (100.25, 101.75),
@@ -221,7 +221,7 @@ fn summaries_match_raw_integrals_peaks_errors_and_half_open_edges() {
             })
             .collect(),
     );
-    let records = generator.source().transactions();
+    let records = generator.source().full().unwrap().transactions();
     let summary = &generator.occupancy;
     for time in 0..750 {
         let active: Vec<_> = records
@@ -295,7 +295,7 @@ fn paged_cursor_order_rank_and_random_access_match_all_raw_overlaps() {
         .collect();
     records.extend((1800..2100).map(|id| record(id, 0, 1500)));
     let generator = loaded(records);
-    let records = generator.source().transactions();
+    let records = generator.source().full().unwrap().transactions();
     let index = &generator;
     for time in (0..1600).step_by(17) {
         let expected: HashSet<_> = records

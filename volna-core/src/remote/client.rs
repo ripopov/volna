@@ -538,7 +538,7 @@ mod tests {
                                 panic!("prepared track");
                             };
                             let loaded = result.unwrap();
-                            assert_eq!(loaded.generators[0].transactions().len(), 5000);
+                            assert_eq!(loaded.generators[0].len(), 5000);
                             assert_eq!(loaded.generators[0].depth(), 1);
                             assert_eq!(loaded.generators[0].median_lifetime(), 5);
                             assert!(raw_owner.upgrade().is_some());

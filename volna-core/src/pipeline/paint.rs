@@ -672,7 +672,7 @@ pub fn paint(
                         idx_color,
                         label_font,
                     ));
-                    let label = PipelineModel::label(tx);
+                    let label = PipelineModel::label(&tx);
                     let color = match tx.status {
                         Status::Aborted => {
                             let stripe_x = if merged {

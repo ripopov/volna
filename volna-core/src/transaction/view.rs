@@ -319,7 +319,7 @@ pub fn view(
     prefs: &ViewPrefs,
 ) -> Option<TxView> {
     let generator = doc.record_generator(track, id)?;
-    let tx = generator.transaction(id)?;
+    let tx = &*generator.transaction(id)?;
     let owner = super::attributes::AttributeOwner::new(
         track,
         doc.traces().get(track.trace)?.generation(),
@@ -1091,12 +1091,14 @@ fn related(
             doc.table_rows(other)
                 .and_then(Result::ok)
                 .and_then(|rows| rows.transaction(target.transaction))
+                .map(std::borrow::Cow::Borrowed)
                 .or_else(|| {
                     doc.projected_generator(other)?
                         .transaction(target.transaction)
                 })
         });
         let label = resident
+            .as_deref()
             .and_then(|tx| tx.attributes.iter().find(|a| a.key == LABEL_ATTRIBUTE))
             .map(|a| budget.value(&a.value, Radix::Dec).0)
             .filter(|label| !label.is_empty())

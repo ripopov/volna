@@ -42,7 +42,7 @@ impl GroupView {
         query: &GroupQuery,
     ) -> Option<Self> {
         let index = generator.points()?;
-        let all = generator.transactions();
+        let all = generator.full()?.transactions();
         let first = all.partition_point(|r| r.begin < range.begin);
         let end = all.partition_point(|r| r.begin <= range.end);
         if first >= end {
@@ -203,6 +203,8 @@ mod tests {
         for severity_filter in [None, Some(0), Some(4), Some(6), Some(99)] {
             for search in ["", "café", "packet 3", "absent"] {
                 let expected: Vec<_> = loaded
+                    .full()
+                    .unwrap()
                     .transactions()
                     .iter()
                     .filter(|r| {
@@ -266,7 +268,7 @@ mod tests {
             .is_none()
         );
 
-        let mut record = loaded.transactions()[0].clone();
+        let mut record = loaded.full().unwrap().transactions()[0].clone();
         record
             .attributes_mut()
             .iter_mut()

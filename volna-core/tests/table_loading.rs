@@ -258,7 +258,7 @@ fn add_instruction_lane(app: &mut App, track: Traced<TrackRef>) {
         .find_map(|entry| entry.lane())
         .unwrap();
     let generator = lane.generator(&app.doc).expect("instruction lane loaded");
-    assert_eq!(generator.transactions().len(), 100);
+    assert_eq!(generator.len(), 100);
     let Some(volna_core::analysis::AnalysisLoad::Ready(index)) = app.doc.transaction_index(track)
     else {
         panic!("missing waveform navigation")

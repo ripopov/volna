@@ -570,7 +570,7 @@ fn the_landing_cpu_and_dram_traces_line_up_on_one_timeline() {
     complete_pending(&mut app);
     let (state, addr) = (history(&app, b(), "state"), history(&app, b(), "addr"));
     let bursts = app.doc.resident_generator(burst).unwrap();
-    let records = bursts.transactions();
+    let records = bursts.full().unwrap().transactions();
     let acts = (0..state.len())
         .filter(|&i| text_at(state.as_ref(), state.time(i)) == "ACT")
         .count();

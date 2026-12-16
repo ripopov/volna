@@ -211,9 +211,9 @@ impl TransactionModel {
         let tx = generator
             .transaction(shown.id)
             .ok_or_else(|| anyhow::anyhow!("Record is not loaded."))?;
-        let target = super::attributes::resolve(tx, id)
+        let target = super::attributes::resolve(&tx, id)
             .ok_or_else(|| anyhow::anyhow!("Attribute is no longer available."))?;
-        read(tx, target)
+        read(&tx, target)
     }
     pub fn copy_attribute(&self, doc: &Document, id: &AttributeId) -> anyhow::Result<String> {
         self.with_attribute(doc, id, |_, target| {

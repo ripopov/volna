@@ -106,7 +106,7 @@ fn point_demo_restores_both_tracks_and_the_simultaneous_log_group() {
         .items()
         .iter()
         .filter_map(|item| item.lane()?.generator(&app.doc))
-        .map(|g| (g.points().unwrap().kind, g.transactions().len()))
+        .map(|g| (g.points().unwrap().kind, g.len()))
         .collect();
     use volna_core::data::points::PointKind;
     assert_eq!(generators, [(PointKind::Log, 490), (PointKind::Event, 676)]);

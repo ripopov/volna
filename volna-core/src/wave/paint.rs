@@ -3463,7 +3463,7 @@ fn paint_lane_row(
     if let Some(g) = generator {
         let mut lines = Vec::new();
         if full_h >= 2.0 * row_h {
-            let n = g.transactions().len();
+            let n = g.len();
             lines.push(if hidden > 0 {
                 let first = lane.first_sub_row + 1;
                 let last = lane.visible_rows().end.min(g.depth());
@@ -3477,7 +3477,7 @@ fn paint_lane_row(
             });
         }
         if full_h >= 3.0 * row_h && g.points().is_none() && hidden > 0 {
-            lines.push(format!("{} records", g.transactions().len()));
+            lines.push(format!("{} records", g.len()));
         }
         for (k, line) in lines.into_iter().enumerate() {
             let origin = point(names.left() + pad, y + row_h * (k + 1) as f32);

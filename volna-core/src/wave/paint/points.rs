@@ -27,7 +27,7 @@ pub(super) fn paint(
         layout.row_height(cells.pos),
     );
     let groups = points::layout(
-        generator.transactions(),
+        generator.full().expect("point source").transactions(),
         index,
         cells.viewport,
         area,
@@ -69,7 +69,7 @@ pub(super) fn paint(
     });
     for group in groups {
         let count = group.records.len();
-        let record = &generator.transactions()[group.records.start];
+        let record = &generator.full().expect("point source").transactions()[group.records.start];
         let selected = cells.selection.is_some_and(|s| {
             Some(s.track) == lane.track()
                 && generator

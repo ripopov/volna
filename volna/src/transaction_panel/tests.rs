@@ -223,7 +223,7 @@ fn cursor_list_reveals_deep_selection_and_keeps_details_after_cursor_moves(
     let (details, selected) = host
         .update(&mut vcx, |ws, window, cx| {
             let generator = ws.app.doc.resident_generator(track).unwrap();
-            let selected = generator.transactions().last().unwrap().id;
+            let selected = generator.headers().next_back().unwrap().id;
             ws.app.doc.shared.cursor = Some(20);
             ws.app.doc.set_record_cursor(RecordCursor {
                 track,

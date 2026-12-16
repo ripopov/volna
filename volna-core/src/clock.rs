@@ -314,7 +314,11 @@ fn signal_timeline(
 pub fn timeline_of(generators: &[Arc<LoadedGenerator>]) -> anyhow::Result<ClockTimeline> {
     let mut raw = Vec::new();
     let mut open = false;
-    for tx in generators.iter().flat_map(|g| g.transactions()) {
+    for tx in generators
+        .iter()
+        .filter_map(|g| g.full())
+        .flat_map(|g| g.transactions())
+    {
         let period = tx
             .attributes
             .iter()

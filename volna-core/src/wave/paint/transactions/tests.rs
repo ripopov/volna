@@ -490,7 +490,7 @@ fn sampled_rows_keep_fill_until_transaction_borders_leave_no_interior() {
                         &mut TextCache::default(),
                         &theme,
                     );
-                    for tx in index.source().transactions() {
+                    for tx in index.source().headers() {
                         let width = (tx.end - tx.begin) as f64 * 1000.0 / end;
                         let center =
                             (tx.begin as f64 + (tx.end - tx.begin) as f64 / 2.0) * 1000.0 / end;
@@ -760,7 +760,7 @@ fn profile_dense_navigation() {
             times.sort_by(f64::total_cmp);
             eprintln!(
                 "density={density} tracks={rows} records={} depth={} p50_ms={:.3} p95_ms={:.3} scene_primitives={} rectangles={}",
-                generator.source().transactions().len(),
+                generator.source().len(),
                 generator.source().depth(),
                 times[times.len() / 2],
                 times[times.len() * 95 / 100],

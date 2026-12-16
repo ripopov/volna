@@ -1163,11 +1163,12 @@ impl Document {
         Some((request_id, data))
     }
 
-    pub fn resident_rows(&self, trace: TraceId) -> impl Iterator<Item = &Arc<GeneratorRows>> {
+    pub fn resident_rows(&self, trace: TraceId) -> impl Iterator<Item = ResidentRows<'_>> {
         self.tracks
             .keys()
             .filter(move |track| track.trace == trace)
             .filter_map(|&track| self.table_rows(track)?.ok())
+            .map(|r| ResidentRows::Table(r))
             .chain(
                 self.projections
                     .keys()
@@ -1178,7 +1179,7 @@ impl Document {
                         {
                             return None;
                         }
-                        Some(self.projected_generator(track)?.rows())
+                        Some(ResidentRows::Timeline(self.projected_generator(track)?))
                     }),
             )
     }
@@ -1226,6 +1227,7 @@ impl Document {
                     .generators
                     .iter()
                     .find(|g| g.generator() == track.item)
+                    .and_then(|g| g.full())
                     .map(|g| g.rows())
                     .ok_or("missing generator"),
             ),
@@ -1844,5 +1846,45 @@ impl Document {
         }
         let detached = self.detach_reference(&before);
         (before, detached)
+    }
+}
+
+pub enum ResidentRows<'a> {
+    Table(&'a GeneratorRows),
+    Timeline(&'a LoadedGenerator),
+}
+
+impl<'a> ResidentRows<'a> {
+    #[must_use]
+    pub fn generator(&self) -> TrackRef {
+        match self {
+            Self::Table(rows) => rows.generator(),
+            Self::Timeline(g) => g.generator(),
+        }
+    }
+    #[must_use]
+    pub fn children(&self, id: TransactionRef) -> &'a [TransactionRef] {
+        match self {
+            Self::Table(rows) => rows.children(id),
+            Self::Timeline(g) => g.children(id),
+        }
+    }
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Table(rows) => rows.transactions().len(),
+            Self::Timeline(g) => g.len(),
+        }
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    #[must_use]
+    pub fn id(&self, i: usize) -> TransactionRef {
+        match self {
+            Self::Table(rows) => rows.transactions()[i].id,
+            Self::Timeline(g) => g.header(i).id,
+        }
     }
 }

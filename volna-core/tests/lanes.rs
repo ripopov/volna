@@ -184,7 +184,7 @@ fn bar_point(app: &App, waves: PanelId, row: usize, ordinal: usize) -> Point {
     let w = app.panels.waves(waves).unwrap();
     let lane = w.items()[row].lane().unwrap();
     let g = lane.generator(&app.doc).unwrap();
-    let tx = &g.transactions()[ordinal];
+    let tx = g.header(ordinal);
     let layout = w.last_layout();
     let vp = w.viewport(&app.doc);
     let width = layout.wave_width_f64();
@@ -607,11 +607,10 @@ fn overflow_controls_scroll_resize_reveal_and_restore_without_repacking() {
 
     let generator = app.doc.resident_generator(a(tracks[0])).unwrap();
     let selected = generator
-        .transactions()
-        .iter()
+        .headers()
         .enumerate()
         .find(|(i, _)| generator.sub_row(*i) >= 10)
-        .map(|(_, tx)| tx.clone())
+        .map(|(_, tx)| tx)
         .unwrap();
     app.handle(Command::SelectTransaction {
         panel: waves,
@@ -744,8 +743,8 @@ fn clicking_a_bar_selects_details_and_occupancy_retains_it() {
         .unwrap()
         .generator(&app.doc)
         .unwrap()
-        .transactions()
-        .to_vec();
+        .headers()
+        .collect::<Vec<_>>();
     let ordinal = (0..g.len())
         .find(|&i| {
             app.panels.waves(waves).unwrap().items()[0]
@@ -821,10 +820,7 @@ fn edge_steps_walk_record_begins_and_ends_on_a_lane() {
             .unwrap()
             .generator(&app.doc)
             .unwrap();
-        g.transactions()
-            .iter()
-            .flat_map(|t| [t.begin, t.end])
-            .collect()
+        g.headers().flat_map(|t| [t.begin, t.end]).collect()
     };
     bounds.sort_unstable();
     bounds.dedup();
@@ -943,8 +939,7 @@ fn cursor_labels_align_with_bar_rows_in_both_themes_and_at_zoom() {
             .unwrap()
             .generator(&app.doc)
             .unwrap();
-        g.transactions()
-            .iter()
+        g.headers()
             .map(|tx| tx.begin)
             .find(|&time| {
                 app.doc
@@ -1069,8 +1064,8 @@ fn bars_keep_separate_rows_and_occupancy_expands_only_on_request() {
         (
             g.median_lifetime(),
             g.depth(),
-            g.transactions()[0].clone(),
-            lane::label(g, &g.transactions()[0]),
+            g.header(0),
+            lane::label(g, &g.record(0)),
         )
     };
     assert!(depth > 5);
@@ -1156,11 +1151,7 @@ fn a_failed_record_is_red_in_bars_and_values() {
             .unwrap()
             .generator(&app.doc)
             .unwrap();
-        g.transactions()
-            .iter()
-            .find(|t| t.status == Status::Error)
-            .unwrap()
-            .clone()
+        g.headers().find(|t| t.status == Status::Error).unwrap()
     };
     let theme = Theme::one_dark();
     show(
@@ -1191,12 +1182,7 @@ fn a_failed_record_is_red_in_bars_and_values() {
 fn cursor_records_keep_the_waveforms_local_cursor_when_selecting_from_the_list() {
     use volna_core::document::RecordCursor;
     let (mut app, _, waves, tracks) = with_lanes(&[CPU0]);
-    let tx = app
-        .doc
-        .resident_generator(a(tracks[0]))
-        .unwrap()
-        .transactions()[0]
-        .clone();
+    let tx = app.doc.resident_generator(a(tracks[0])).unwrap().header(0);
     let time = tx.begin;
     {
         let App { panels, doc, .. } = &mut app;
@@ -1347,11 +1333,11 @@ fn revealed_sub_rows_autosave_round_trip_and_follow_undo() {
     let (mut app, _, waves, tracks) = with_lanes(&[CPU1]);
     let track = a(tracks[0]);
     let source = app.doc.resident_generator(track).unwrap();
-    let ordinal = (0..source.transactions().len())
+    let ordinal = (0..source.len())
         .max_by_key(|&i| source.sub_row(i))
         .unwrap();
-    let id = source.transactions()[ordinal].id;
-    app.doc.shared.cursor = Some(source.transactions()[ordinal].begin);
+    let id = source.header(ordinal).id;
+    app.doc.shared.cursor = Some(source.header(ordinal).begin);
     app.handle(Command::SelectTransaction {
         panel: waves,
         track,

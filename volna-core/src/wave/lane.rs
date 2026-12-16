@@ -292,7 +292,7 @@ impl LaneGeometry {
 #[must_use]
 pub fn hit(index: &TransactionIndex, sub: usize, time: f64, tolerance: f64) -> Option<usize> {
     let row = index.row(sub)?;
-    let records = index.source().transactions();
+    let records = index.source();
     if let Some(i) = row.at(time.max(0.0).floor() as u64) {
         return Some(i);
     }
@@ -301,9 +301,9 @@ pub fn hit(index: &TransactionIndex, sub: usize, time: f64, tolerance: f64) -> O
         .copied()
         .min_by(|&a, &b| {
             let distance = |i: usize| {
-                (records[i].begin as f64 - time)
+                (records.header(i).begin as f64 - time)
                     .abs()
-                    .min((records[i].end as f64 - time).abs())
+                    .min((records.header(i).end as f64 - time).abs())
             };
             distance(a).total_cmp(&distance(b))
         })
@@ -394,7 +394,7 @@ impl Edges<'_> {
 pub(crate) fn edges<'a>(lane: &TxLane, doc: &'a Document) -> Option<Edges<'a>> {
     let source = lane.generator(doc)?;
     if source.points().is_some() {
-        return Some(Edges::Points(source.transactions()));
+        return Some(Edges::Points(source.full()?.transactions()));
     }
     match doc.transaction_index(lane.track()?)? {
         crate::analysis::AnalysisLoad::Ready(index) => Some(Edges::Transactions(index)),
@@ -433,9 +433,9 @@ pub fn row_values(
             let tx = index
                 .row(sub)
                 .and_then(|row| row.at(cursor))
-                .map(|i| &index.source().transactions()[i]);
+                .map(|i| index.source().record(i));
             tx.map_or_else(LaneReadout::default, |tx| {
-                let text = label(index.source(), tx);
+                let text = label(index.source(), &tx);
                 LaneReadout {
                     truncated: text.len() > limit,
                     text: truncate(text, limit),
@@ -455,7 +455,7 @@ pub fn value_text(
 ) -> LaneReadout {
     use crate::data::text::{attribute_value_min_bytes, format_attribute, truncate};
     if let Some(index) = generator.points() {
-        let records = generator.transactions();
+        let records = generator.full().expect("point source").transactions();
         let first = records.partition_point(|r| r.begin < cursor);
         let end = records.partition_point(|r| r.begin <= cursor);
         let counts = index.counts(first..end);

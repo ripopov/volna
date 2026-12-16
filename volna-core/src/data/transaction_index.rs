@@ -6,7 +6,7 @@ use super::{
 use std::ops::Range;
 use std::sync::Arc;
 use volna_trace::{
-    data::transactions::{Status, Transaction},
+    data::transactions::Status,
     remote::memory::{MemoryBudget, Reservation},
 };
 
@@ -30,7 +30,7 @@ struct RowData {
 
 pub struct TransactionRow<'a> {
     data: &'a RowData,
-    records: &'a [Transaction],
+    records: &'a LoadedGenerator,
 }
 
 impl<'a> TransactionRow<'a> {
@@ -41,7 +41,9 @@ impl<'a> TransactionRow<'a> {
             .partition_point(|&time| before(time));
         let start = block * BLOCK;
         let end = (start + BLOCK).min(self.data.ordinals.len());
-        start + self.data.ordinals[start..end].partition_point(|&i| before(self.records[i].begin))
+        start
+            + self.data.ordinals[start..end]
+                .partition_point(|&i| before(self.records.header(i).begin))
     }
 
     #[must_use]
@@ -49,7 +51,7 @@ impl<'a> TransactionRow<'a> {
         let first = self
             .data
             .ordinals
-            .partition_point(|&i| (self.records[i].end as f64) < start);
+            .partition_point(|&i| (self.records.header(i).end as f64) < start);
         let last = self.partition_begins(|time| time as f64 <= end);
         &self.data.ordinals[first.min(last)..last]
     }
@@ -58,7 +60,7 @@ impl<'a> TransactionRow<'a> {
     pub fn at(&self, time: u64) -> Option<usize> {
         let end = self.partition_begins(|begin| begin <= time);
         let i = *self.data.ordinals.get(end.checked_sub(1)?)?;
-        let tx = &self.records[i];
+        let tx = self.records.header(i);
         (time < tx.end || time == tx.begin && tx.begin == tx.end).then_some(i)
     }
 
@@ -71,7 +73,7 @@ impl<'a> TransactionRow<'a> {
     pub(crate) fn sample(&self, start: f64, end: f64) -> Option<(usize, Status)> {
         let last = self.partition_begins(|time| (time as f64) < end);
         let ordinal = *self.data.ordinals.get(last.checked_sub(1)?)?;
-        let tx = &self.records[ordinal];
+        let tx = self.records.header(ordinal);
         if !(tx.end as f64 > start || tx.begin == tx.end && tx.begin as f64 >= start) {
             return None;
         }
@@ -99,13 +101,12 @@ pub struct TransactionIndex {
 impl TransactionIndex {
     #[must_use]
     pub fn active_count(&self, time: u64) -> usize {
-        self.intervals.count(self.source.transactions(), time)
+        self.intervals.count(self.source.as_ref(), time)
     }
 
     #[must_use]
     pub fn active_rank(&self, time: u64, ordinal: usize) -> Option<usize> {
-        self.intervals
-            .rank(self.source.transactions(), time, ordinal)
+        self.intervals.rank(self.source.as_ref(), time, ordinal)
     }
     #[must_use]
     pub fn source(&self) -> &LoadedGenerator {
@@ -116,7 +117,7 @@ impl TransactionIndex {
         source: Arc<LoadedGenerator>,
         budget: Option<&MemoryBudget>,
     ) -> anyhow::Result<Self> {
-        let occupancy = Arc::new(Occupancy::build(source.transactions(), budget)?);
+        let occupancy = Arc::new(Occupancy::build_records(source.headers(), budget)?);
         Self::with_occupancy(source, occupancy, budget)
     }
 
@@ -126,11 +127,11 @@ impl TransactionIndex {
         budget: Option<&MemoryBudget>,
     ) -> anyhow::Result<Self> {
         let mut storage = Storage::new("the transaction track index", size_of::<Self>(), budget)?;
-        let records = source.transactions();
+        let records = source.as_ref();
         let intervals = Intervals::build(records, &mut storage)?;
         let mut counts = storage.vec(source.depth())?;
         counts.resize(source.depth(), [0usize; 3]);
-        for (ordinal, tx) in records.iter().enumerate() {
+        for (ordinal, tx) in records.headers().enumerate() {
             let count = &mut counts[source.sub_row(ordinal)];
             count[0] += 1;
             count[1] += usize::from(tx.status == Status::Error);
@@ -152,7 +153,7 @@ impl TransactionIndex {
                 .checked_mul(2)
                 .ok_or_else(|| anyhow::anyhow!("boundary index size overflow"))?,
         )?;
-        for (ordinal, tx) in records.iter().enumerate() {
+        for (ordinal, tx) in records.headers().enumerate() {
             boundaries.extend([tx.begin, tx.end]);
             let row = &mut rows[source.sub_row(ordinal)];
             row.ordinals.push(ordinal);
@@ -199,7 +200,7 @@ impl TransactionIndex {
     pub fn row(&self, row: usize) -> Option<TransactionRow<'_>> {
         self.rows.get(row).map(|data| TransactionRow {
             data,
-            records: self.source.transactions(),
+            records: self.source.as_ref(),
         })
     }
 
@@ -238,7 +239,7 @@ impl TransactionIndex {
     /// Returns at most 128 records; the next page starts after the returned ranks.
     #[must_use]
     pub fn active_page(&self, time: u64, range: Range<usize>) -> Vec<usize> {
-        self.intervals.page(self.source.transactions(), time, range)
+        self.intervals.page(self.source.as_ref(), time, range)
     }
 }
 
@@ -269,7 +270,7 @@ fn union(spans: &mut Vec<Span>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use volna_trace::data::transactions::{SpanKind, TrackRef, TransactionRef};
+    use volna_trace::data::transactions::{SpanKind, TrackRef, Transaction, TransactionRef};
 
     fn record(id: u64, begin: u64, end: u64) -> Transaction {
         Transaction {
@@ -315,8 +316,7 @@ mod tests {
             for start in [-10.5f64, 100.25, 0.0, 21.0, 600.0, 740.0, 11.3] {
                 let hidden: Vec<_> = index
                     .source()
-                    .transactions()
-                    .iter()
+                    .headers()
                     .enumerate()
                     .filter(|(i, _)| !visible.contains(&index.source().sub_row(*i)))
                     .map(|(_, tx)| tx)

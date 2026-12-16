@@ -166,3 +166,63 @@ impl Storage {
         self.held
     }
 }
+
+#[derive(Debug)]
+pub(crate) enum PackedIndices {
+    Narrow(Vec<u8>),
+    Wide(Vec<usize>),
+}
+
+impl PackedIndices {
+    pub(crate) fn from_rows(rows: Vec<usize>, depth: usize) -> Self {
+        if depth <= 256 {
+            Self::Narrow(
+                rows.into_iter()
+                    .map(|r| u8::try_from(r).expect("row below depth"))
+                    .collect(),
+            )
+        } else {
+            Self::Wide(rows)
+        }
+    }
+
+    pub(crate) fn new(
+        storage: &mut Storage,
+        capacity: usize,
+        maximum: usize,
+    ) -> anyhow::Result<Self> {
+        Ok(if u8::try_from(maximum).is_ok() {
+            Self::Narrow(storage.vec(capacity)?)
+        } else {
+            Self::Wide(storage.vec(capacity)?)
+        })
+    }
+
+    pub(crate) fn push(&mut self, value: usize) {
+        match self {
+            Self::Narrow(v) => v.push(u8::try_from(value).expect("count exceeds observed maximum")),
+            Self::Wide(v) => v.push(value),
+        }
+    }
+
+    pub(crate) fn set(&mut self, index: usize, value: usize) {
+        match self {
+            Self::Narrow(v) => v[index] = u8::try_from(value).expect("index exceeds maximum"),
+            Self::Wide(v) => v[index] = value,
+        }
+    }
+
+    pub(crate) fn get(&self, index: usize) -> usize {
+        match self {
+            Self::Narrow(v) => usize::from(v[index]),
+            Self::Wide(v) => v[index],
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Self::Narrow(v) => v.capacity(),
+            Self::Wide(v) => v.capacity() * size_of::<usize>(),
+        }
+    }
+}

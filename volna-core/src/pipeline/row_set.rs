@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::Range;
 use std::sync::Arc;
+use volna_trace::data::pipeline::Header;
 
 use super::{
     activity::Activity,
@@ -81,9 +82,11 @@ impl TransactionTable for MergedTable<'_> {
             .pipeline_row(entry.ordinal as usize)
     }
 
-    fn get(&self, index: usize) -> &Transaction {
+    fn get(&self, index: usize) -> Header {
         let entry = self.entries[index];
-        &self.streams[entry.stream as usize].generator.transactions()[entry.ordinal as usize]
+        self.streams[entry.stream as usize]
+            .generator
+            .header(entry.ordinal as usize)
     }
 }
 
@@ -131,11 +134,7 @@ impl PrepareRows {
                 .sync_visible_index(&self.visibility, &self.lane, self.budget.as_ref());
             return Ok(rows);
         }
-        let total: usize = self
-            .streams
-            .iter()
-            .map(|s| s.generator.transactions().len())
-            .sum();
+        let total: usize = self.streams.iter().map(|s| s.generator.len()).sum();
         anyhow::ensure!(
             total < HIDDEN_ROW as usize,
             "Too many rows in this pipeline"
@@ -342,12 +341,9 @@ impl MergedRows {
         }
 
         if streams.len() == 1 && order.is_start() {
-            let txs = streams[0].generator.transactions();
+            let txs = &streams[0].generator;
             let len = txs.len();
-            let bounds = txs
-                .first()
-                .zip(txs.last())
-                .map(|(first, last)| (first.begin, last.begin));
+            let bounds = txs.begin_bounds();
             return Self {
                 reservation: None,
                 fingerprint,
@@ -373,20 +369,17 @@ impl MergedRows {
         }
 
         if order.is_start() {
-            let total: usize = streams
-                .iter()
-                .map(|s| s.generator.transactions().len())
-                .sum();
+            let total: usize = streams.iter().map(|s| s.generator.len()).sum();
             let mut entries = Vec::with_capacity(total);
             let mut reverse: Vec<Vec<u32>> = streams
                 .iter()
-                .map(|s| vec![0u32; s.generator.transactions().len()])
+                .map(|s| vec![0u32; s.generator.len()])
                 .collect();
             let stream_begin_bounds: Vec<Option<(u64, u64)>> = streams
                 .iter()
                 .map(|s| {
-                    let txs = s.generator.transactions();
-                    txs.first().zip(txs.last()).map(|(f, l)| (f.begin, l.begin))
+                    let txs = &s.generator;
+                    txs.begin_bounds()
                 })
                 .collect();
 
@@ -394,7 +387,7 @@ impl MergedRows {
             let mut heap: BinaryHeap<Reverse<(u64, u32, u32)>> =
                 BinaryHeap::with_capacity(streams.len());
             for (s, stream) in streams.iter().enumerate() {
-                if let Some(first) = stream.generator.transactions().first() {
+                if let Some(first) = stream.generator.headers().next() {
                     heap.push(Reverse((first.begin, s as u32, 0)));
                 }
             }
@@ -406,17 +399,27 @@ impl MergedRows {
                 });
                 reverse[stream_idx as usize][ordinal as usize] = merged_row as u32;
                 let next_ord = ordinal as usize + 1;
-                let txs = streams[stream_idx as usize].generator.transactions();
+                let txs = &streams[stream_idx as usize].generator;
                 if next_ord < txs.len() {
-                    heap.push(Reverse((txs[next_ord].begin, stream_idx, next_ord as u32)));
+                    heap.push(Reverse((
+                        txs.header(next_ord).begin,
+                        stream_idx,
+                        next_ord as u32,
+                    )));
                 }
             }
 
             let min_begin = entries.first().map_or(u64::MAX, |e| {
-                streams[e.stream as usize].generator.transactions()[e.ordinal as usize].begin
+                streams[e.stream as usize]
+                    .generator
+                    .header(e.ordinal as usize)
+                    .begin
             });
             let max_begin = entries.last().map_or(0, |e| {
-                streams[e.stream as usize].generator.transactions()[e.ordinal as usize].begin
+                streams[e.stream as usize]
+                    .generator
+                    .header(e.ordinal as usize)
+                    .begin
             });
             let index = if entries.is_empty() {
                 None
@@ -454,14 +457,11 @@ impl MergedRows {
         }
 
         // General non-Start RowOrder permutation across 1 or more streams.
-        let total: usize = streams
-            .iter()
-            .map(|s| s.generator.transactions().len())
-            .sum();
+        let total: usize = streams.iter().map(|s| s.generator.len()).sum();
         let mut staged = Vec::with_capacity(total);
         let mut reverse: Vec<Vec<u32>> = streams
             .iter()
-            .map(|s| vec![HIDDEN_ROW; s.generator.transactions().len()])
+            .map(|s| vec![HIDDEN_ROW; s.generator.len()])
             .collect();
         let mut stream_begin_bounds: Vec<Option<(u64, u64)>> = vec![None; streams.len()];
         let mut min_begin = u64::MAX;
@@ -472,7 +472,7 @@ impl MergedRows {
             let mut s_min = u64::MAX;
             let mut s_max = 0u64;
             let mut s_any = false;
-            for ord in 0..stream.generator.transactions().len() {
+            for ord in 0..stream.generator.len() {
                 let tx = &*stream.generator.pipeline_row(ord);
                 let Some(ev) = evaluate_row_sort(tx, order, resolved_stages, primary_lane) else {
                     unmatched_count += 1;
@@ -820,12 +820,9 @@ impl<'a> RowSet<'a> {
         Some((&inner.streams[stream], ordinal))
     }
 
-    pub(super) fn header(&self, row: usize) -> Option<(usize, &Transaction)> {
+    pub(super) fn header(&self, row: usize) -> Option<(usize, Cow<'_, Transaction>)> {
         let (source, ordinal) = self.locate(row)?;
-        Some((
-            source.source_index,
-            &source.generator.transactions()[ordinal],
-        ))
+        Some((source.source_index, source.generator.record(ordinal)))
     }
 
     /// Materialize only the requested row when stages use compact storage.
@@ -859,7 +856,7 @@ impl RowSet<'_> {
         out.reserve(limit.min(inner.len));
         if inner.uses_direct_stream() {
             let st = &inner.streams[0];
-            let records = st.generator.transactions();
+            let records = st.generator.as_ref();
             if let Some(index) = &st.generator.row_index {
                 index.visit_overlapping(records, view, limit, &mut |row| {
                     out.push((st.source_index, st.generator.pipeline_row(row)));
@@ -992,9 +989,9 @@ impl RowSet<'_> {
         if inner.uses_direct_stream() {
             let g = &inner.streams[0].generator;
             if let Some(index) = &g.row_index {
-                index.raster_aborted(g.transactions(), 0, map, &mut mask);
+                index.raster_aborted(g.as_ref(), 0, map, &mut mask);
             } else {
-                for (row, tx) in g.transactions().iter().enumerate() {
+                for (row, tx) in g.headers().enumerate() {
                     if tx.status == Status::Aborted {
                         map.aborted(row, &mut mask);
                     }
@@ -1038,7 +1035,7 @@ impl RowSet<'_> {
 
         if inner.uses_direct_stream() {
             let g = &inner.streams[0].generator;
-            let records = g.transactions();
+            let records = g.as_ref();
             if let Some(index) = &g.row_index {
                 let mut result = index.activity_mapped(
                     g.as_ref(),
@@ -1131,7 +1128,7 @@ impl RowSet<'_> {
         let end_u64 = view.end.max(0.0).ceil() as u64;
         for (s, stream) in inner.streams.iter().enumerate() {
             let rev = &inner.reverse[s];
-            let mut visit = |ordinal: usize, _: &Transaction| {
+            let mut visit = |ordinal: usize, _: Header| {
                 let row = rev[ordinal];
                 if row == HIDDEN_ROW {
                     return true;
@@ -1152,7 +1149,7 @@ impl RowSet<'_> {
                 true
             };
             if stream.generator.stages_exceed_owner() {
-                for (ordinal, tx) in stream.generator.transactions().iter().enumerate() {
+                for (ordinal, tx) in stream.generator.headers().enumerate() {
                     visit(ordinal, tx);
                 }
             } else {
@@ -1205,7 +1202,7 @@ impl RowSet<'_> {
             combined.earlier |= (min_b as f64) < view.start;
             combined.later |= (max_b as f64) > view.end;
             let g = &stream.generator;
-            let records = g.transactions();
+            let records = g.as_ref();
             let rev = &inner.reverse[s];
             let merged_activity = |selected: &[u32]| {
                 inner.index.as_ref().map(|index| {
@@ -1267,7 +1264,7 @@ impl RowSet<'_> {
             } else {
                 let mut best =
                     best_target.unwrap_or((u8::MAX, f64::INFINITY, f64::INFINITY, usize::MAX));
-                let mut visit = |ordinal: usize, _: &Transaction| {
+                let mut visit = |ordinal: usize, _: Header| {
                     let row = rev[ordinal];
                     if row == HIDDEN_ROW {
                         return true;
@@ -1288,7 +1285,7 @@ impl RowSet<'_> {
                     true
                 };
                 if g.stages_exceed_owner() {
-                    for (ordinal, tx) in records.iter().enumerate() {
+                    for (ordinal, tx) in records.headers().enumerate() {
                         visit(ordinal, tx);
                     }
                 } else {
