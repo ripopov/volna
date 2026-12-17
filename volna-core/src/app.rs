@@ -37,7 +37,7 @@ use crate::wave::model::{
 };
 use crate::wave::timeline::format_time;
 use volna_trace::data::Member;
-use volna_trace::data::transactions::{TrackRef, TransactionRef};
+use volna_trace::data::transactions::{Track, TrackRef, TransactionRef};
 use volna_trace::data::{ScopeId, SignalRef, VarId};
 use volna_trace::session::{LoadRequest as TraceRequest, OpenSpec, Session};
 
@@ -3807,49 +3807,36 @@ impl App {
 
     #[must_use]
     pub fn pipeline_generators(&self) -> Vec<(String, Traced<TrackRef>)> {
-        let traces = self.doc.traces();
-        traces
-            .loaded()
-            .flat_map(|(trace, session)| {
-                session
-                    .tracks()
-                    .iter()
-                    .filter(|t| t.kind == "PIPELINE")
-                    .map(move |t| {
-                        let path = t.path.join(".");
-                        let label = if traces.is_combined() {
-                            format!("{trace} · {path}")
-                        } else {
-                            path
-                        };
-                        (label, Traced::new(trace, t.id))
-                    })
-            })
-            .collect()
+        self.generators_matching(|_, track| track.kind == "PIPELINE")
     }
 
     #[must_use]
     pub fn transaction_generators(&self) -> Vec<(String, Traced<TrackRef>)> {
+        self.generators_matching(|id, _| !self.doc.clocks.is_clock_track(id))
+    }
+
+    fn generators_matching(
+        &self,
+        include: impl Fn(Traced<TrackRef>, &Track) -> bool,
+    ) -> Vec<(String, Traced<TrackRef>)> {
         let traces = self.doc.traces();
-        let clocks = &self.doc.clocks;
-        traces
-            .loaded()
-            .flat_map(|(trace, session)| {
-                session
-                    .tracks()
-                    .iter()
-                    .filter(move |t| !clocks.is_clock_track(Traced::new(trace, t.id)))
-                    .map(move |t| {
-                        let path = t.path.join(".");
-                        let label = if traces.is_combined() {
-                            format!("{trace} · {path}")
-                        } else {
-                            path
-                        };
-                        (label, Traced::new(trace, t.id))
-                    })
-            })
-            .collect()
+        let mut generators = Vec::new();
+        for (trace, session) in traces.loaded() {
+            for track in session.tracks() {
+                let id = Traced::new(trace, track.id);
+                if !include(id, track) {
+                    continue;
+                }
+                let path = track.path.join(".");
+                let label = if traces.is_combined() {
+                    format!("{trace} · {path}")
+                } else {
+                    path
+                };
+                generators.push((label, id));
+            }
+        }
+        generators
     }
 
     fn time_range_text(&self) -> String {
