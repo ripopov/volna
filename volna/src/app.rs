@@ -2567,15 +2567,12 @@ impl Render for Workspace {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .when_some(t.islands, |el, _| {
-                    el.paddings({
-                        let p = island_insets.unwrap();
-                        gpui_kit::Edges {
-                            left: p.right,
-                            right: p.left,
-                            top: p.bottom,
-                            bottom: p.top,
-                        }
+                .when_some(island_insets, |el, p| {
+                    el.paddings(gpui_kit::Edges {
+                        left: p.right,
+                        right: p.left,
+                        top: px(0.),
+                        bottom: p.top,
                     })
                 })
                 .when_some(sidebar, |el, sidebar| {
