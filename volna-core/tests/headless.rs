@@ -246,6 +246,7 @@ fn aliases_share_pending_and_loaded_histories() {
     assert_eq!(app.take_requests().len(), 1);
     let signal = source.hierarchy.var(0).signal;
     let history = source.inner.load_signal(signal).unwrap();
+    let before = Arc::strong_count(&history);
     app.deliver(LoadResult::Signals {
         trace: TraceId::A,
         generation: loads(&app),
@@ -268,13 +269,11 @@ fn aliases_share_pending_and_loaded_histories() {
             .iter()
             .all(|i| Arc::ptr_eq(&history, i.signal().unwrap().history.as_ref().unwrap()))
     );
-    let weak = Arc::downgrade(&history);
-    let before = weak.strong_count();
     app.close_trace();
     assert_eq!(
-        weak.strong_count(),
-        before - 2,
-        "rows released their histories"
+        Arc::strong_count(&history),
+        before,
+        "all views released the history"
     );
 }
 

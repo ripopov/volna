@@ -602,7 +602,7 @@ impl Status {
 }
 
 struct Job {
-    request: u64,
+    request: Option<u64>,
     cancelled: Arc<AtomicBool>,
     status: Status,
 }
@@ -616,50 +616,38 @@ impl Drop for Job {
 #[derive(Default)]
 pub(crate) struct Computations {
     jobs: HashMap<Key, Job>,
-    sources: HashMap<Traced<SignalRef>, Result<Arc<dyn SignalHistory>, String>>,
+    sources: HashMap<Traced<SignalRef>, crate::document::SignalHandle>,
     next_request: u64,
     generation: Option<u64>,
-    wanted_sources: HashSet<Traced<SignalRef>>,
 }
 
 impl Computations {
     pub fn clear(&mut self) {
         self.jobs.clear();
         self.sources.clear();
-        self.wanted_sources.clear();
     }
 
     pub fn retain(&mut self, wanted: &HashSet<Key>, sources: &HashSet<Traced<SignalRef>>) {
-        self.wanted_sources.clone_from(sources);
         self.jobs.retain(|key, _| wanted.contains(key));
-        self.sources
-            .retain(|signal, _| self.wanted_sources.contains(signal));
-    }
-
-    pub fn needs_source(&self, signal: Traced<SignalRef>) -> bool {
-        !self.sources.contains_key(&signal)
+        self.sources.retain(|signal, _| sources.contains(signal));
     }
 
     pub fn status(&self, key: &Key) -> Option<&Status> {
         self.jobs.get(key).map(|j| &j.status)
     }
 
-    pub fn source(&self, signal: Traced<SignalRef>) -> Option<&Arc<dyn SignalHistory>> {
-        self.sources.get(&signal)?.as_ref().ok()
-    }
-
-    pub fn deliver_source(
-        &mut self,
-        signal: Traced<SignalRef>,
-        result: Result<Arc<dyn SignalHistory>, String>,
-    ) {
-        if self.wanted_sources.contains(&signal) {
-            self.sources.insert(signal, result);
+    pub fn retry_inputs(&mut self) {
+        for job in self.jobs.values_mut() {
+            if job.request.is_none() && matches!(job.status, Status::Failed(_)) {
+                job.status = Status::Waiting;
+            }
         }
     }
 
-    pub fn retry(&mut self) {
-        self.sources.retain(|_, s| s.is_ok());
+    pub fn retry(&mut self, doc: &mut crate::Document) {
+        for &signal in self.sources.keys() {
+            doc.retry_signal(signal);
+        }
         self.jobs
             .retain(|_, j| !matches!(j.status, Status::Failed(_)));
     }
@@ -668,53 +656,54 @@ impl Computations {
         &mut self,
         wanted: HashSet<Key>,
         source_demand: &HashSet<Traced<SignalRef>>,
-        resident: &crate::wave::model::Resident,
-        generation: u64,
+        doc: &mut crate::Document,
         budget: &MemoryBudget,
     ) -> Vec<LoadRequest> {
+        let generation = doc.generation();
         if self.generation != Some(generation) {
             self.clear();
             self.generation = Some(generation);
         }
         self.retain(&wanted, source_demand);
         let mut requests = Vec::new();
-        for signal in source_demand {
-            if let Some(source) = resident.get(signal) {
-                self.sources.insert(*signal, Ok(source.clone()));
-            }
+        for &signal in source_demand {
+            self.sources
+                .entry(signal)
+                .or_insert_with(|| doc.acquire_signal(signal));
         }
         for key in wanted {
             let job = self.jobs.entry(key.clone()).or_insert_with(|| Job {
-                request: 0,
+                request: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 status: Status::Waiting,
             });
             if !matches!(job.status, Status::Waiting) {
                 continue;
             }
-            let sources = key
-                .signals()
-                .map(|signal| self.sources.get(&signal))
-                .collect::<Vec<_>>();
-            if let Some(error) = sources.iter().find_map(|s| match s {
-                Some(Err(e)) => Some(e.clone()),
-                _ => None,
-            }) {
-                job.status = Status::Failed(error);
-            } else if let Some(sources) = sources
-                .into_iter()
-                .map(|s| s?.as_ref().ok().cloned())
-                .collect::<Option<Vec<_>>>()
-            {
+            use crate::document::SignalState;
+            let mut sources = Vec::new();
+            let mut waiting = false;
+            for signal in key.signals() {
+                match self.sources[&signal].state() {
+                    SignalState::Loading => waiting = true,
+                    SignalState::Failed(error) => {
+                        job.status = Status::Failed(error);
+                        waiting = true;
+                        break;
+                    }
+                    SignalState::Ready(history) => sources.push(history),
+                }
+            }
+            if !waiting {
                 self.next_request = self
                     .next_request
                     .checked_add(1)
                     .expect("computed-signal request identities exhausted");
-                job.request = self.next_request;
+                job.request = Some(self.next_request);
                 job.status = Status::Building;
                 requests.push(LoadRequest::Derived {
                     key,
-                    request: job.request,
+                    request: self.next_request,
                     sources,
                     budget: budget.clone(),
                     cancelled: job.cancelled.clone(),
@@ -733,7 +722,7 @@ impl Computations {
         let Some(job) = self.jobs.get_mut(&key) else {
             return false;
         };
-        if job.request != request || !matches!(job.status, Status::Building) {
+        if job.request != Some(request) || !matches!(job.status, Status::Building) {
             return false;
         }
         job.status = match result {

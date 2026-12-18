@@ -4,7 +4,6 @@ use anyhow::{Context, Result};
 
 use super::{Panel, PanelKind};
 use crate::document::Document;
-use crate::wave::model::Resident;
 
 pub(crate) enum Prop {
     Title(Option<String>),
@@ -57,17 +56,15 @@ impl crate::trace::Retime for Prop {
 }
 
 impl PanelKind {
-    pub(crate) fn adopt(&mut self, doc: &mut Document, resident: &Resident) -> Result<()> {
+    pub(crate) fn adopt(&mut self, doc: &mut Document) -> Result<()> {
         match self {
             Self::Waves(w) => {
-                if w.needs_attach() {
-                    w.attach_rows(doc, resident);
-                }
+                w.attach_rows(doc);
                 Ok(())
             }
             Self::Pipeline(p) => p.attach(doc),
             Self::Table(t) => {
-                let result = t.attach(doc, resident);
+                let result = t.attach(doc);
                 if let Err(error) = &result {
                     t.state = crate::table::TableState::Failed(error.to_string());
                 }

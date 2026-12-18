@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use volna_core::testing::a_all;
 
-use volna_core::Document;
 use volna_core::app::SettingsCommand;
 use volna_core::panels::PanelsCommand;
 use volna_core::panels::{Axis, Layout, PanelId, PanelKind, Panels};
@@ -398,21 +397,11 @@ fn invalid_and_stale_dock_proposals_are_atomic() {
 
 #[test]
 fn split_copies_rows_but_shares_history_and_clears_transient_input() {
-    let mut p = wave_panels();
-    let mut doc = Document::new();
-    let source = Arc::new(ProceduralTrace::new(10));
-    doc.set_session(source.clone());
+    let mut app = linked_app();
+    volna_core::testing::complete_pending(&mut app);
+    let p = &mut app.panels;
     let a = p.focused_id();
     let w = p.focused_mut().kind.waves_mut().unwrap();
-    w.add_members(
-        &mut doc,
-        &volna_core::testing::a_all([0, 1].map(volna_trace::data::Member::Var)),
-        &Default::default(),
-    );
-    w.finish_signal(
-        volna_core::testing::a(source.hierarchy().var(0).signal),
-        source.load_signal(source.hierarchy().var(0).signal),
-    );
     w.drag = Some(volna_core::wave::model::Drag::Cursor);
     let b = p.create(a, Some(Axis::Vertical)).unwrap();
     let wa = p.get(a).unwrap().kind.waves().unwrap();

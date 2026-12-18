@@ -254,21 +254,10 @@ impl App {
     pub(crate) fn apply(&mut self, edit: Edit) -> Result<Edit> {
         Ok(match edit {
             Edit::Rows { panel, mut splices } => {
-                let detached = splices
-                    .iter()
-                    .flat_map(|s| &s.insert)
-                    .filter_map(|e| e.signal())
-                    .any(|s| {
-                        s.source.signal().is_some() && s.history.is_none() && s.error.is_none()
-                    });
-                if detached {
-                    let resident = self.resident_histories();
-                    crate::wave::model::attach_rows(
-                        splices.iter_mut().flat_map(|s| &mut s.insert),
-                        &mut self.doc,
-                        &resident,
-                    );
-                }
+                crate::wave::model::attach_rows(
+                    splices.iter_mut().flat_map(|s| &mut s.insert),
+                    &mut self.doc,
+                );
                 let waves = self
                     .panels
                     .waves_mut(panel)

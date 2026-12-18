@@ -1452,3 +1452,96 @@ fn closing_the_table_after_a_refused_upgrade_frees_room_for_pipeline_retry() {
         Rows::Ready(_)
     ));
 }
+
+#[test]
+fn retrying_a_shared_signal_from_the_table_recovers_both_views() {
+    use volna_core::session::LoadResult;
+    let mut app = App::new();
+    app.set_session(fixture());
+    complete_pending(&mut app);
+    app.handle(Command::AddVars(a_all([0])));
+    let waves = app.panels.focused_id();
+    let pending = app.take_requests();
+    app.handle(Command::OpenTable {
+        selected: a_all([Member::Var(0)]),
+        clicked: None,
+    });
+    let table = app.panels.focused_id();
+    for request in pending {
+        app.deliver(request.fail(anyhow::anyhow!("read interrupted")));
+    }
+    assert!(matches!(
+        app.panels.get(table).unwrap().kind.table().unwrap().state,
+        TableState::Failed(_)
+    ));
+    assert_eq!(app.panels.waves(waves).unwrap().loaded_count(), 0);
+
+    app.handle(Command::Table(table, TableCommand::Retry));
+    assert!(
+        app.panels
+            .waves(waves)
+            .unwrap()
+            .signal(0)
+            .unwrap()
+            .error
+            .is_none()
+    );
+    let mut decoded = 0;
+    for request in app.take_requests() {
+        let result = request.perform();
+        if let LoadResult::Signals { results, .. } = &result {
+            decoded += results.len();
+        }
+        app.deliver(result);
+    }
+    assert_eq!(decoded, 1);
+    complete_pending(&mut app);
+    assert!(
+        !app.panels
+            .get(table)
+            .unwrap()
+            .kind
+            .table()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(app.panels.waves(waves).unwrap().loaded_count(), 1);
+}
+
+#[test]
+fn a_table_keeps_a_waveform_resident_until_the_last_view_closes() {
+    use volna_core::panels::PanelsCommand;
+    let mut app = App::new();
+    app.set_session(fixture());
+    complete_pending(&mut app);
+    app.handle(Command::AddVars(a_all([0])));
+    let waves = app.panels.focused_id();
+    app.handle(Command::OpenTable {
+        selected: a_all([Member::Var(0)]),
+        clicked: None,
+    });
+    let table = app.panels.focused_id();
+    app.handle(Command::Panels(PanelsCommand::Close(waves)));
+    complete_pending(&mut app);
+    assert!(
+        !app.panels
+            .get(table)
+            .unwrap()
+            .kind
+            .table()
+            .unwrap()
+            .is_empty()
+    );
+
+    app.handle(Command::AddVars(a_all([0])));
+    let reopened = app.panels.focused_id();
+    assert_eq!(app.panels.focused_waves().unwrap().loaded_count(), 1);
+    app.handle(Command::Panels(PanelsCommand::Close(table)));
+    assert_eq!(app.panels.focused_waves().unwrap().loaded_count(), 1);
+    app.handle(Command::Panels(PanelsCommand::Close(reopened)));
+
+    app.handle(Command::AddVars(a_all([0])));
+    assert_eq!(app.panels.focused_waves().unwrap().loaded_count(), 0);
+    complete_pending(&mut app);
+    assert_eq!(app.panels.focused_waves().unwrap().loaded_count(), 1);
+}

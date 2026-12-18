@@ -291,7 +291,7 @@ mod tests {
             MemoryBudget::new(8 << 20),
             Translators::builtin(),
         );
-        table.attach(&mut doc, &Default::default()).unwrap();
+        table.attach(&mut doc).unwrap();
         assert_eq!(table.len(), 2);
         table.detach(&mut doc);
         assert_eq!(budget.used(), retained);

@@ -57,16 +57,13 @@ impl RemoteClient {
         }
     }
     pub fn sync_demand(&mut self, app: &mut crate::app::App) {
-        let wanted = app.signal_demand();
         self.inner.retain_queued(|job| match job {
             RawRequest::Signals {
                 tag,
                 generation,
                 signals,
                 ..
-            } => app
-                .doc
-                .retain_queued_signals(*tag, *generation, signals, &wanted),
+            } => app.doc.retain_queued_signals(*tag, *generation, signals),
             RawRequest::Track {
                 tag,
                 generation,

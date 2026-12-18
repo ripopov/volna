@@ -231,6 +231,7 @@ impl From<RowHeight> for u8 {
 
 #[derive(Clone)]
 pub struct DisplayedSignal {
+    pub(crate) load: Option<crate::document::SignalHandle>,
     pub source_shape: SignalShape,
     pub projection: Option<crate::data::projection::BitSlice>,
     pub bus: Option<super::bus::BusExpansion>,
@@ -362,14 +363,24 @@ impl DisplayedSignal {
         })
     }
 
-    pub(crate) fn attach(&mut self, raw: Option<Arc<dyn SignalHistory>>) {
-        if self.projection.is_some() {
-            self.history = None;
-            self.projection_source = raw;
-        } else {
-            self.history = raw;
-            self.projection_source = None;
+    fn sync_signal(&mut self) {
+        use crate::document::SignalState;
+        let Some(load) = &self.load else { return };
+        if self.raw_history().is_some() {
+            return;
         }
+        self.error = match load.state() {
+            SignalState::Loading => None,
+            SignalState::Failed(error) => Some(error),
+            SignalState::Ready(history) => {
+                if self.projection.is_some() {
+                    self.projection_source = Some(history);
+                } else {
+                    self.history = Some(history);
+                }
+                None
+            }
+        };
     }
 
     #[must_use]
@@ -540,9 +551,9 @@ impl RowKey {
         }
     }
 
-    fn row(self, doc: &mut Document, loaded: &Resident) -> Option<WaveRow> {
+    fn row(self, doc: &mut Document) -> Option<WaveRow> {
         match self {
-            Self::Signal(var) => var_row(doc, var, loaded),
+            Self::Signal(var) => var_row(doc, var),
             Self::Track(track) => {
                 let session = doc.session(track.trace)?;
                 if let Some(clock) = doc.clocks.of_track(track, session.tracks()) {
@@ -743,6 +754,7 @@ impl WaveRow {
     pub fn detached(&self) -> Self {
         let mut row = self.clone();
         if let Self::Signal(item) = &mut row {
+            item.load = None;
             item.history = None;
             item.projection_source = None;
             if item.source.input_signal().is_some() {
@@ -789,26 +801,17 @@ impl WaveRow {
     }
 }
 
-pub(crate) fn attach_rows<'a>(
-    rows: impl IntoIterator<Item = &'a mut Entry>,
-    doc: &mut Document,
-    resident: &Resident,
-) {
+pub(crate) fn attach_rows<'a>(rows: impl IntoIterator<Item = &'a mut Entry>, doc: &mut Document) {
     for row in rows.into_iter().filter_map(|e| e.row.signal_mut()) {
         let Some(signal) = row.source.signal() else {
             continue;
         };
-        if row.raw_history().is_some() || row.error.is_some() {
-            continue;
-        }
-        row.attach(resident.get(&signal).cloned());
-        if row.raw_history().is_none() {
-            doc.request_signal(signal);
+        if row.load.is_none() {
+            row.load = Some(doc.acquire_signal(signal));
+            row.sync_signal();
         }
     }
 }
-
-pub type Resident = HashMap<Traced<SignalRef>, Arc<dyn SignalHistory>>;
 
 enum EdgeSource<'a> {
     History(Arc<dyn SignalHistory>),
@@ -1586,25 +1589,8 @@ impl WaveModel {
         self.clear_hover();
     }
 
-    pub(crate) fn attach_rows(&mut self, doc: &mut Document, resident: &Resident) {
-        attach_rows(&mut self.items, doc, resident);
-    }
-
-    pub(crate) fn needs_attach(&self) -> bool {
-        self.items.iter().any(|e| {
-            e.signal().is_some_and(|s| {
-                s.source.signal().is_some() && s.raw_history().is_none() && s.error.is_none()
-            })
-        })
-    }
-
-    pub(crate) fn clear_error(&mut self, signal: Traced<SignalRef>) {
-        for row in self
-            .signals_mut()
-            .filter(|s| s.source.signal() == Some(signal))
-        {
-            row.error = None;
-        }
+    pub(crate) fn attach_rows(&mut self, doc: &mut Document) {
+        attach_rows(&mut self.items, doc);
     }
 
     pub(crate) fn reveal_entry(&mut self, doc: &Document, entry: usize) {
@@ -1633,12 +1619,7 @@ impl WaveModel {
         }
     }
 
-    pub fn add_members(
-        &mut self,
-        doc: &mut Document,
-        members: &[Traced<Member>],
-        loaded: &Resident,
-    ) {
+    pub fn add_members(&mut self, doc: &mut Document, members: &[Traced<Member>]) {
         let mut existing = HashMap::new();
         for (index, entry) in self.items.iter().enumerate() {
             if let Some(key) = RowKey::from_row(doc, &entry.row) {
@@ -1656,7 +1637,7 @@ impl WaveModel {
             let index = if let Some(&index) = existing.get(&key) {
                 index
             } else {
-                let Some(row) = key.row(doc, loaded) else {
+                let Some(row) = key.row(doc) else {
                     continue;
                 };
                 let index = first + insert.len();
@@ -1720,7 +1701,6 @@ impl WaveModel {
         doc: &mut Document,
         scope: Traced<volna_trace::data::ScopeId>,
         recursive: bool,
-        loaded: Resident,
     ) -> bool {
         let Some(session) = doc.session(scope.trace).cloned() else {
             return false;
@@ -1738,9 +1718,7 @@ impl WaveModel {
                 .map(Member::Var)
                 .chain(s.generators.iter().map(Member::Generator));
             let rows: Vec<_> = members
-                .filter_map(|member| {
-                    RowKey::from_member(doc, scope.with(member))?.row(doc, &loaded)
-                })
+                .filter_map(|member| RowKey::from_member(doc, scope.with(member))?.row(doc))
                 .collect();
             entries.extend(rows.into_iter().map(|row| Entry::new(depth as u8 + 1, row)));
         }
@@ -1776,18 +1754,9 @@ impl WaveModel {
         }
     }
 
-    pub fn finish_signal(
-        &mut self,
-        signal: Traced<SignalRef>,
-        result: anyhow::Result<Arc<dyn SignalHistory>>,
-    ) {
-        let result = result.map_err(|e| e.to_string());
-        for item in self
-            .signals_mut()
-            .filter(|i| i.source.signal() == Some(signal))
-        {
-            item.attach(result.as_ref().ok().cloned());
-            item.error = result.as_ref().err().cloned();
+    pub(crate) fn sync_signals(&mut self) {
+        for row in self.signals_mut() {
+            row.sync_signal();
         }
     }
 
@@ -1877,6 +1846,7 @@ impl WaveModel {
         };
         signal.scope.clear();
         signal.name.clone_from(&definition.name);
+        signal.load = None;
         signal.source = RowSource::Computed { inputs, definition };
         signal.history = measurement
             .as_ref()
@@ -2016,12 +1986,13 @@ impl WaveModel {
     pub(crate) fn reload_rows(&mut self, doc: &mut Document) {
         for row in self.signals_mut() {
             if row.source.signal().is_some() {
+                row.load = None;
                 row.history = None;
                 row.projection_source = None;
                 row.error = None;
             }
         }
-        attach_rows(&mut self.items, doc, &Resident::new());
+        attach_rows(&mut self.items, doc);
     }
 
     pub fn copy_selected(&self, doc: &mut Document) -> anyhow::Result<Option<String>> {
@@ -2078,7 +2049,7 @@ impl WaveModel {
         true
     }
 
-    pub fn paste(&mut self, doc: &mut Document, loaded: &Resident) {
+    pub fn paste(&mut self, doc: &mut Document) {
         if doc.copied_rows.is_empty() {
             return;
         }
@@ -2093,14 +2064,7 @@ impl WaveModel {
             },
         };
         let mut rows = doc.copied_rows.clone();
-        for row in rows.iter_mut().filter_map(|e| e.row.signal_mut()) {
-            if let Some(signal) = row.source.signal() {
-                row.attach(loaded.get(&signal).cloned());
-                if row.raw_history().is_none() {
-                    doc.request_signal(signal);
-                }
-            }
-        }
+        attach_rows(&mut rows, doc);
         let to = if rows.iter().any(|e| e.depth + to.depth >= tree::MAX_DEPTH) {
             Place {
                 at: self.items.len(),
@@ -4635,7 +4599,7 @@ pub(crate) fn scope_nodes(
     nodes
 }
 
-fn var_row(doc: &mut Document, var: Traced<VarId>, loaded: &Resident) -> Option<WaveRow> {
+fn var_row(doc: &mut Document, var: Traced<VarId>) -> Option<WaveRow> {
     let session = doc.session(var.trace)?.clone();
     let h = session.hierarchy();
     let v = h.get_var(var.item)?;
@@ -4643,15 +4607,15 @@ fn var_row(doc: &mut Document, var: Traced<VarId>, loaded: &Resident) -> Option<
     let translator = doc
         .enum_translator(var)
         .unwrap_or_else(|| doc.translators.default_for_variable(v));
-    let history = loaded.get(&signal).cloned();
-    let needs_load = history.is_none();
+
     let analog = (v.shape == SignalShape::Real && analog::supports(v.shape, translator.as_ref()))
         .then(|| {
             let mut a = Analog::new(AnalogDraw::default(), AnalogRange::Trace);
             a.restore_height = Some(RowHeight::DEFAULT);
             a
         });
-    let row = WaveRow::from(DisplayedSignal {
+    let mut row = DisplayedSignal {
+        load: Some(doc.acquire_signal(signal)),
         source_shape: v.shape,
         projection: None,
         bus: matches!(v.shape, SignalShape::Vector { .. }).then(super::bus::BusExpansion::default),
@@ -4666,7 +4630,7 @@ fn var_row(doc: &mut Document, var: Traced<VarId>, loaded: &Resident) -> Option<
         scope: h.scope_path(v.scope).join("."),
         shape: v.shape,
         translator,
-        history,
+        history: None,
         measurement: None,
         error: None,
         height: if analog.is_some() {
@@ -4677,11 +4641,9 @@ fn var_row(doc: &mut Document, var: Traced<VarId>, loaded: &Resident) -> Option<
         analog,
         overlay_hidden: false,
         tint: None,
-    });
-    if needs_load {
-        doc.request_signal(signal);
-    }
-    Some(row)
+    };
+    row.sync_signal();
+    Some(row.into())
 }
 
 fn snapped_time(

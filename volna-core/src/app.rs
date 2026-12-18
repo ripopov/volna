@@ -39,7 +39,7 @@ use crate::wave::timeline::format_time;
 use volna_trace::data::Member;
 use volna_trace::data::transactions::{Track, TrackRef, TransactionRef};
 use volna_trace::data::{ScopeId, SignalRef, VarId};
-use volna_trace::session::{LoadRequest as TraceRequest, OpenSpec, Session};
+use volna_trace::session::{OpenSpec, Session};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -783,51 +783,7 @@ impl App {
                 self.sidebar_visible,
             ));
         }
-        if requests
-            .iter()
-            .any(|r| matches!(r, LoadRequest::Trace(TraceRequest::Signals { .. })))
-        {
-            let wanted = self.signal_demand();
-            requests.retain_mut(|request| {
-                if let LoadRequest::Trace(TraceRequest::Signals {
-                    tag: trace,
-                    generation,
-                    signals,
-                    ..
-                }) = request
-                {
-                    self.doc
-                        .retain_queued_signals(*trace, *generation, signals, &wanted)
-                } else {
-                    true
-                }
-            });
-        }
         requests
-    }
-
-    pub(crate) fn signal_demand(
-        &self,
-    ) -> std::collections::HashSet<Traced<volna_trace::data::SignalRef>> {
-        self.panels
-            .iter()
-            .filter_map(|panel| panel.kind.waves())
-            .flat_map(|waves| waves.items().iter().map(|e| &e.row))
-            .filter_map(WaveRow::signal_ref)
-            .chain(
-                self.doc
-                    .clocks
-                    .iter()
-                    .filter_map(|c| Some(Traced::new(c.trace, c.source.signal()?))),
-            )
-            .chain(self.derived_sources())
-            .chain(
-                self.panels
-                    .iter()
-                    .filter_map(|panel| panel.kind.table())
-                    .flat_map(|table| table.signal_demand()),
-            )
-            .collect()
     }
 
     #[must_use]
@@ -882,6 +838,17 @@ impl App {
                     window,
                     h.generators().get(id)?.track.0,
                 )
+            }
+        }
+    }
+
+    fn refresh_signal_views(&mut self) {
+        for panel in self.panels.iter_mut() {
+            if let Some(waves) = panel.kind.waves_mut() {
+                waves.sync_signals();
+            }
+            if let Some(table) = panel.kind.table_mut() {
+                table.refresh(&self.doc);
             }
         }
     }
@@ -984,22 +951,9 @@ impl App {
                 self.sync_selection();
                 self.changed();
             }
-            Some(Delivered::Signals(trace, results)) => {
+            Some(Delivered::Signals) => {
                 self.initialize_pipelines();
-                for (signal, result) in results {
-                    let signal = Traced::new(trace, signal);
-                    let result = result.map_err(|e| e.to_string());
-                    self.computations.deliver_source(signal, result.clone());
-                    for panel in self.panels.iter_mut() {
-                        if let Some(w) = panel.kind.waves_mut() {
-                            w.finish_signal(signal, result.clone().map_err(anyhow::Error::msg));
-                        }
-                        if let Some(table) = panel.kind.table_mut() {
-                            table.finish_signal(signal, result.clone());
-                            table.refresh(&self.doc);
-                        }
-                    }
-                }
+                self.refresh_signal_views();
                 self.sync_analog_summaries();
                 self.changed();
             }
@@ -1065,11 +1019,11 @@ impl App {
         if ids.is_empty() {
             return Vec::new();
         }
-        let resident = self.resident_histories();
+
         let mut notices = Vec::new();
         for &id in ids {
             if let Some(panel) = self.panels.get_mut(id)
-                && let Err(error) = panel.kind.adopt(&mut self.doc, &resident)
+                && let Err(error) = panel.kind.adopt(&mut self.doc)
             {
                 notices.push(format!("{}: {error:#}", panel.title()));
             }
@@ -1303,6 +1257,10 @@ impl App {
         self.cancel_pipeline_opening(&command);
         self.update_marker_tooltip(&command, now);
         self.dispatch(command, now);
+        if self.doc.take_signal_retry() {
+            self.computations.retry_inputs();
+            self.refresh_signal_views();
+        }
         self.sync_derived_source();
         if !pointer {
             let wanted = self.derived_demand();
@@ -1884,12 +1842,8 @@ impl App {
                     .panels
                     .waves_mut(panel)
                     .and_then(|w| w.menu_select(&self.doc, &action));
-                if let Some(signal) = retry
-                    && self.doc.request_signal(signal)
-                {
-                    for waves in self.panels.iter_mut().filter_map(|p| p.kind.waves_mut()) {
-                        waves.clear_error(signal);
-                    }
+                if let Some(signal) = retry {
+                    self.doc.retry_signal(signal);
                 }
                 self.changed();
             }
@@ -2438,27 +2392,6 @@ impl App {
         self.reveal_transaction_in_table(track, shown.id, Some(shown.track), panel, origin);
     }
 
-    fn resident_histories(&self) -> crate::wave::model::Resident {
-        self.panels
-            .iter()
-            .filter_map(|panel| panel.kind.waves())
-            .flat_map(|waves| waves.items().iter().map(|e| &e.row))
-            .filter_map(WaveRow::signal)
-            .filter_map(|row| Some((row.source.signal()?, row.raw_history()?.clone())))
-            .chain(
-                self.derived_sources()
-                    .into_iter()
-                    .filter_map(|signal| Some((signal, self.computations.source(signal)?.clone()))),
-            )
-            .chain(
-                self.panels
-                    .iter()
-                    .filter_map(|panel| panel.kind.table())
-                    .flat_map(super::table::model::TableModel::histories),
-            )
-            .collect()
-    }
-
     fn account_local_session(&self, session: Arc<dyn Session>) -> anyhow::Result<Arc<dyn Session>> {
         volna_trace::session::account_local_session(session, self.viewer_budget.clone())
     }
@@ -2941,9 +2874,9 @@ impl App {
         let Some(target) = self.waves_target() else {
             return;
         };
-        let loaded = self.resident_histories();
+
         if let Some(w) = self.panels.waves_mut(target)
-            && w.add_scope_group(&mut self.doc, scope, recursive, loaded)
+            && w.add_scope_group(&mut self.doc, scope, recursive)
         {
             self.changed();
         }
@@ -2971,9 +2904,9 @@ impl App {
         let Some(target) = self.waves_target() else {
             return;
         };
-        let loaded = self.resident_histories();
+
         if let Some(waves) = self.panels.waves_mut(target) {
-            waves.add_members(&mut self.doc, members, &loaded);
+            waves.add_members(&mut self.doc, members);
         }
         self.variables.notice = None;
         self.sync_lane_tracks();
@@ -3147,9 +3080,9 @@ impl App {
         if self.doc.copied_rows.is_empty() || self.panels.waves(panel).is_none() {
             return;
         }
-        let loaded = self.resident_histories();
+
         if let Some(w) = self.panels.waves_mut(panel) {
-            w.paste(&mut self.doc, &loaded);
+            w.paste(&mut self.doc);
         }
         self.changed();
     }

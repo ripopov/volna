@@ -1,7 +1,6 @@
 //! The trace set seen from the app: adding a trace beside the open ones, closing one of
 //! several, naming them, and what the panels and the sidebar do when the set changes.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -187,7 +186,7 @@ impl App {
             }
             if let Some(table) = panel.kind.table_mut() {
                 table.detach(doc);
-                if let Err(error) = table.attach(doc, &HashMap::default()) {
+                if let Err(error) = table.attach(doc) {
                     table.state = crate::table::TableState::Failed(error.to_string());
                 }
             }

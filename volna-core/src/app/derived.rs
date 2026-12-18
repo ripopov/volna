@@ -409,7 +409,7 @@ impl App {
             }
             Command::Preview => {
                 editor.refresh_preview(&self.doc)?;
-                self.computations.retry();
+                self.computations.retry(&mut self.doc);
                 return Ok(());
             }
             Command::Stop => {
@@ -597,13 +597,6 @@ impl App {
             )
             .collect()
     }
-    pub(super) fn derived_sources(&self) -> HashSet<Traced<volna_trace::data::SignalRef>> {
-        self.derived_demand()
-            .iter()
-            .flat_map(Key::signals)
-            .collect()
-    }
-
     pub(super) fn sync_derived(&mut self) -> Vec<crate::LoadRequest> {
         if let Some(editor) = &self.derived_editor
             && self.panels.waves(editor.panel).is_none()
@@ -631,19 +624,10 @@ impl App {
         self.refresh_derived_preview();
         let wanted = self.derived_demand();
         let sources: HashSet<_> = wanted.iter().flat_map(Key::signals).collect();
-        let resident = self.resident_histories();
-        let requests = self.computations.sync(
-            wanted,
-            &sources,
-            &resident,
-            self.doc.generation(),
-            &self.viewer_memory_budget(),
-        );
-        for signal in sources {
-            if self.computations.needs_source(signal) {
-                self.doc.request_signal(signal);
-            }
-        }
+        let budget = self.viewer_memory_budget();
+        let requests = self
+            .computations
+            .sync(wanted, &sources, &mut self.doc, &budget);
         self.attach_derived();
         requests
     }

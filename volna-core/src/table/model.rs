@@ -1,6 +1,5 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use web_time::Instant;
@@ -22,11 +21,10 @@ use crate::geometry::{MouseButton, Point, Rect};
 use crate::nav::{Link, NavState};
 use crate::scene::{FontRole, TextMeasure};
 use crate::theme::Theme;
-use crate::trace::Traced;
 use crate::wave::model::PointerEvent;
+use volna_trace::data::SignalHistory;
 use volna_trace::data::loaded_tracks::GeneratorRows;
 use volna_trace::data::transactions::{AttributeType, Transaction, TransactionRef};
-use volna_trace::data::{SignalHistory, SignalRef};
 use volna_trace::remote::memory::{MemoryBudget, Reservation};
 
 pub use crate::data::text::{COPY_BYTES, PREVIEW_BYTES};
@@ -212,7 +210,7 @@ pub struct TableModel {
     pointer: Option<Point>,
     rows: Rows,
     axis_build: Option<SignalAxisBuild>,
-    signal_results: HashMap<Traced<SignalRef>, Result<Arc<dyn SignalHistory>, String>>,
+    signal_loads: Vec<crate::document::SignalHandle>,
     attached: bool,
     budget: MemoryBudget,
     panel_reservation: Option<Reservation>,
@@ -326,7 +324,7 @@ impl TableModel {
             pointer: None,
             rows: Rows::None,
             axis_build: None,
-            signal_results: HashMap::new(),
+            signal_loads: Vec::new(),
             attached: false,
             budget,
             panel_reservation: None,
@@ -353,11 +351,7 @@ impl TableModel {
         clone
     }
 
-    pub fn attach(
-        &mut self,
-        doc: &mut Document,
-        resident: &crate::wave::model::Resident,
-    ) -> anyhow::Result<()> {
+    pub fn attach(&mut self, doc: &mut Document) -> anyhow::Result<()> {
         if self.attached {
             return Ok(());
         }
@@ -404,11 +398,7 @@ impl TableModel {
                     return Ok(());
                 }
                 for signal in sources.iter().filter_map(|source| source.signal) {
-                    if let Some(history) = resident.get(&signal) {
-                        self.signal_results.insert(signal, Ok(history.clone()));
-                    } else {
-                        doc.request_signal(signal);
-                    }
+                    self.signal_loads.push(doc.acquire_signal(signal));
                 }
                 self.refresh(doc);
             }
@@ -430,7 +420,7 @@ impl TableModel {
         self.attached = false;
         self.rows = Rows::None;
         self.axis_build = None;
-        self.signal_results.clear();
+        self.signal_loads.clear();
         self.window = PreparedWindow::default();
         self.request = self.request.wrapping_add(1);
     }
@@ -438,34 +428,6 @@ impl TableModel {
     pub(crate) fn park(&mut self, doc: &mut Document) {
         self.detach(doc);
         self.panel_reservation = None;
-    }
-
-    pub fn signal_demand(&self) -> Box<dyn Iterator<Item = Traced<SignalRef>> + '_> {
-        if !self.attached {
-            return Box::new(std::iter::empty());
-        }
-        match &self.source {
-            TableSource::Signals(sources) => Box::new(sources.iter().filter_map(|s| s.signal)),
-            TableSource::Generator(_) | TableSource::Statistics(_) => Box::new(std::iter::empty()),
-        }
-    }
-
-    #[must_use]
-    pub fn histories(&self) -> Vec<(Traced<SignalRef>, Arc<dyn SignalHistory>)> {
-        self.signal_results
-            .iter()
-            .filter_map(|(&signal, result)| result.as_ref().ok().map(|h| (signal, h.clone())))
-            .collect()
-    }
-
-    pub fn finish_signal(
-        &mut self,
-        signal: Traced<SignalRef>,
-        result: Result<Arc<dyn SignalHistory>, String>,
-    ) {
-        if self.attached && self.signal_demand().any(|wanted| wanted == signal) {
-            self.signal_results.insert(signal, result);
-        }
     }
 
     pub(crate) fn upgrade(&mut self, doc: &Document, previous: &Arc<GeneratorRows>) {
@@ -602,19 +564,20 @@ impl TableModel {
                 {
                     return;
                 }
+                if self.signal_loads.len() != sources.len() {
+                    self.state = TableState::Unavailable;
+                    return;
+                }
                 let mut histories = Vec::with_capacity(sources.len());
-                for source in sources {
-                    let Some(signal) = source.signal else {
-                        self.state = TableState::Unavailable;
-                        return;
-                    };
-                    match self.signal_results.get(&signal) {
-                        Some(Ok(history)) => histories.push(history.clone()),
-                        Some(Err(error)) => {
-                            self.state = TableState::Failed(error.clone());
+                for load in &self.signal_loads {
+                    use crate::document::SignalState;
+                    match load.state() {
+                        SignalState::Ready(history) => histories.push(history),
+                        SignalState::Failed(error) => {
+                            self.state = TableState::Failed(error);
                             return;
                         }
-                        None => {
+                        SignalState::Loading => {
                             self.state = TableState::Loading;
                             return;
                         }
@@ -2267,8 +2230,7 @@ impl TableModel {
             }
         }
         if !self.attached {
-            let resident = HashMap::new();
-            return self.attach(doc, &resident).is_ok();
+            return self.attach(doc).is_ok();
         }
         if matches!(self.state, TableState::Refused(_)) {
             self.state = TableState::Loading;
@@ -2285,10 +2247,7 @@ impl TableModel {
             TableSource::Signals(sources) => {
                 let mut requested = false;
                 for signal in sources.iter().filter_map(|s| s.signal) {
-                    if self.signal_results.get(&signal).is_some_and(Result::is_err) {
-                        self.signal_results.remove(&signal);
-                        requested |= doc.request_signal(signal);
-                    }
+                    requested |= doc.retry_signal(signal);
                 }
                 if requested {
                     self.state = TableState::Loading;
@@ -3222,6 +3181,9 @@ mod tests {
     use crate::pipeline::TrackSource;
     use crate::table::SignalSource;
     use crate::table::layout::MIN_COLUMN_WIDTH;
+    use crate::trace::Traced;
+    use std::collections::HashMap;
+    use volna_trace::data::SignalRef;
     use volna_trace::data::history::VecHistory;
     use volna_trace::data::transactions::{AttributeValue, SpanKind, Status, TransactionAttribute};
     use volna_trace::data::{SignalShape, WaveValue};
@@ -3256,9 +3218,7 @@ mod tests {
             budget,
             Translators::builtin(),
         );
-        model
-            .attach(&mut Document::new(), &Default::default())
-            .unwrap();
+        model.attach(&mut Document::new()).unwrap();
         model
     }
 
@@ -3290,9 +3250,7 @@ mod tests {
             budget.clone(),
             Translators::builtin(),
         );
-        model
-            .attach(&mut Document::new(), &Default::default())
-            .unwrap();
+        model.attach(&mut Document::new()).unwrap();
         model
             .build_signal_rows(vec![history(&[2, 8], &["0", "1"])])
             .unwrap();
@@ -6174,9 +6132,7 @@ mod tests {
             budget.clone(),
             Translators::builtin(),
         );
-        model
-            .attach(&mut Document::new(), &Default::default())
-            .unwrap();
+        model.attach(&mut Document::new()).unwrap();
         assert!(matches!(model.state, TableState::Refused(_)));
         drop(blocker);
 

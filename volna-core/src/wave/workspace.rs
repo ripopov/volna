@@ -755,6 +755,7 @@ pub(crate) fn restore(raw: &RawValue, ctx: &mut RestoreContext<'_>) -> Result<Pa
         items.push(Entry::new(
             depth,
             WaveRow::from(DisplayedSignal {
+                load: None,
                 source_shape,
                 projection,
                 bus,
