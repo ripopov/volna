@@ -51,7 +51,7 @@ def main():
         distribution_notices.verify(lambda name: (staged / "notices" / name).read_bytes())
         (staged / "README.txt").write_text(
             "Run volna with a VTR, FST, Kanata, or saved .volna.json workspace.\n"
-            "Keep vtr beside volna: it converts FST and Kanata imports automatically.\n"
+            "Keep vtr beside volna: it converts Kanata imports automatically.\n"
             "Dependency licenses are in notices/.\n",
             encoding="utf-8",
         )

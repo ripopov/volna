@@ -63,7 +63,7 @@ function fixture(script = success) {
   };
   const uri = {
     scheme: "vscode-remote",
-    fsPath: path.join(tmpdir(), "a file '$(test).fst"),
+    fsPath: path.join(tmpdir(), "a file '$(test).kanata"),
   };
   const panel = {
     webview: {
@@ -274,27 +274,21 @@ test("superseded conversions cannot launch a stale server or remove the new reco
   await assert.rejects(fs.access(path.dirname(newOutput)), { code: "ENOENT" });
 });
 
-test("VTR opens directly and all supported compressed import extensions convert", async () => {
+test("VTR and FST open directly and Kanata imports convert", async () => {
   const f = fixture();
-  const direct = { ...f.uri, fsPath: "/remote/direct.vtr" };
-  const recording = await prepareTrace(
-    f.vscode,
-    f.context,
-    direct,
-    new AbortController().signal,
-    () => assert.fail("converter started for VTR"),
-  );
-  assert.equal(recording.path, direct.fsPath);
-  await recording.dispose();
-  for (const suffix of [
-    "fst",
-    "fst.gz",
-    "kanata",
-    "kanata.gz",
-    "log",
-    "log.gz",
-    "KANATA.GZ",
-  ]) {
+  for (const suffix of ["vtr", "fst", "FST.GZ"]) {
+    const direct = { ...f.uri, fsPath: `/remote/direct.${suffix}` };
+    const recording = await prepareTrace(
+      f.vscode,
+      f.context,
+      direct,
+      new AbortController().signal,
+      () => assert.fail("converter started for native format"),
+    );
+    assert.equal(recording.path, direct.fsPath);
+    await recording.dispose();
+  }
+  for (const suffix of ["kanata", "kanata.gz", "log", "log.gz", "KANATA.GZ"]) {
     const uri = { ...f.uri, fsPath: `/remote/trace.${suffix}` };
     const converted = await prepareTrace(
       f.vscode,

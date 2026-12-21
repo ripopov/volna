@@ -84,7 +84,7 @@ impl Workspace {
                     view.child(
                         div()
                             .whitespace_normal()
-                            .child(SharedString::from(format!("Converting {name} to VTR…"))),
+                            .child(SharedString::from(format!("Loading {name}…"))),
                     )
                 })
                 .child(
@@ -112,11 +112,13 @@ impl Workspace {
                         .flex_col()
                         .gap_1()
                         .child(size("Input file", progress.input_bytes))
-                        .child(size("Output VTR", progress.output_bytes)),
+                        .when(progress.output_bytes > 0, |view| {
+                            view.child(size("Output VTR", progress.output_bytes))
+                        }),
                 )
                 .child(
                     Button::new(SharedString::from(format!("cancel-conversion-{trace}")))
-                        .label("Cancel conversion")
+                        .label("Cancel loading")
                         .ghost()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let command = if trace.is_a() {

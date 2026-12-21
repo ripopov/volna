@@ -56,7 +56,7 @@ exports.run = async function () {
         .getConfiguration("workbench")
         .update("colorTheme", theme, vscode.ConfigurationTarget.Global);
       const uri = vscode.Uri.file(path.join(root, name));
-      if (converted)
+      if (!name.endsWith(".vtr"))
         await vscode.commands.executeCommand(
           "vscode.openWith",
           uri,

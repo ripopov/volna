@@ -772,7 +772,7 @@ impl App {
             model.sync_selected_detail(&mut self.doc);
             requests.extend(model.prepare_rows(panel.id, &self.doc));
         }
-        requests.extend(self.doc.take_requests());
+        requests.extend(self.doc.take_requests_with_budget(Some(&budget)));
         {
             let budget = self.viewer_memory_budget();
             requests.extend(self.activity.sync(

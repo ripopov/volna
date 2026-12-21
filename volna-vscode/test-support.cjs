@@ -16,7 +16,13 @@ const traces = [
     source: "vtr/vtr-convert/tests/fixtures/values.fst",
     theme: "Default Dark Modern",
     viewport: [5, 20],
-    converted: true,
+  },
+  {
+    name: "values.fst.gz",
+    source: "vtr/vtr-convert/tests/fixtures/values.fst",
+    gzip: true,
+    theme: "Default Light Modern",
+    viewport: [5, 20],
   },
   {
     name: "pipeline.kanata",

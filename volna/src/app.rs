@@ -1087,7 +1087,14 @@ impl Workspace {
             this.update(cx, |this, cx| {
                 #[cfg(not(target_family = "wasm"))]
                 this.native_imports.finish(&result);
+                #[cfg(target_family = "wasm")]
+                let opening = matches!(&result, volna_core::session::LoadResult::Opened { trace, generation, .. }
+                    if this.app.doc.traces().get(*trace).is_some_and(|slot| slot.generation() == *generation));
                 this.app.deliver(result);
+                #[cfg(target_family = "wasm")]
+                if opening && let TraceState::Error(message) = this.app.trace_state() {
+                    crate::web::open_error(&message);
+                }
                 this.after(None, cx);
             })
             .ok();
@@ -1860,13 +1867,6 @@ impl Workspace {
     }
 
     fn loading_message(&self, name: &str) -> String {
-        #[cfg(not(target_family = "wasm"))]
-        if self
-            .native_imports
-            .converting(volna_core::trace::TraceId::A)
-        {
-            return format!("Converting {name} to VTR…");
-        }
         format!("Loading {name}…")
     }
 

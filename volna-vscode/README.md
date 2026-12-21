@@ -1,24 +1,24 @@
 # Volna for VS Code
 
 VS Code opens `.vtr` files in Volna's read-only waveform editor by default. Use
-**Volna: Open Waveform Viewer** from the Command Palette to import FST or Kanata
+**Volna: Open Waveform Viewer** from the Command Palette to open FST or Kanata
 recordings. Kanata imports accept `.kanata`, `.log`, and their gzip-compressed
-forms. FST imports accept `.fst` and `.fst.gz`.
+forms. FST files can use `.fst` and `.fst.gz`.
 
-The GPUI viewer runs in the webview. The bundled `volna-server` reads VTR on the
+The GPUI viewer runs in the webview. The bundled `volna-server` reads VTR and FST on the
 workspace host, including Remote SSH workspaces. The bundled `vtr` CLI converts
-FST and Kanata before the server starts.
+Kanata before the server starts.
 
-Conversion runs on the workspace host. A cancellable VS Code progress
+Kanata conversion runs on the workspace host. A cancellable VS Code progress
 notification shows the phase, phase percentage when measurable, input file size,
 and current VTR size on disk. The converted VTR stays in a private temporary
 directory until the server stops. Closing the editor, replacing an open request,
 or encountering an error stops its child processes and removes temporary files.
-VTR opens directly. Source files are never overwritten.
+VTR and FST open directly. Source files are never overwritten.
 
 Viewer commands, VS Code themes, resource settings, and saved `.volna.json`
 workspaces pass through the extension host. Settings and saved workspaces retain
-the original source URI, so reopening an import converts that source again.
+the original source URI, so reopening a Kanata import converts that source again.
 
 The viewer toolbar provides zoom, fit, panning, transition navigation, and sidebar
 toggles. It controls the active waveform panel and restores keyboard focus after

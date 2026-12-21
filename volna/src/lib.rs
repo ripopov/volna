@@ -388,6 +388,10 @@ pub mod web {
     pub fn trace_closed(trace_uri: &str) {
         post(serde_json::json!({"type":"closeTrace", "traceUri":trace_uri}));
     }
+    pub fn open_error(text: &str) {
+        post(serde_json::json!({"type":"openError", "text":text}));
+    }
+
     pub fn notice(text: &str) {
         post(serde_json::json!({"type":"notice", "text":text}));
     }

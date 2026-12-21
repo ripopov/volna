@@ -1,4 +1,4 @@
-//! Native imports run through the installed converter before entering the VTR loader.
+//! Cancellable native opens and Kanata conversion.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -29,6 +29,7 @@ impl Imports {
         });
     }
 
+    #[cfg(test)]
     pub fn converting(&self, trace: TraceId) -> bool {
         self.pending.keys().any(|&(id, _)| id == trace)
     }
@@ -73,6 +74,7 @@ impl Imports {
                 trace,
                 generation,
                 spec: OpenSpec::Path(path),
+                ..
             } if is_import(path) => {
                 let cancellation = Cancellation::default();
                 cancellation
@@ -93,12 +95,28 @@ impl Imports {
                     trace,
                     generation,
                     spec: OpenSpec::Path(path),
+                    budget,
                 },
                 Some((cancel, progress)),
             ) => LoadResult::Opened {
                 trace,
                 generation,
-                result: open(&path, &cancel, progress, converter_path),
+                result: OpenSpec::Path(path.clone())
+                    .open_with(budget.as_ref(), |completed, total| {
+                        ensure!(!cancel.load(Ordering::Relaxed), "open cancelled");
+                        let mut status = progress.lock().expect("import progress lock");
+                        status.phase = vtr_progress::Phase::Reading;
+                        status.completed = completed;
+                        status.total = total;
+                        Ok(())
+                    })
+                    .or_else(|error| {
+                        if error.is::<volna_trace::session::KanataImportRequired>() {
+                            convert(&path, &cancel, progress, converter_path)
+                        } else {
+                            Err(error)
+                        }
+                    }),
             },
             (request, _) => request.perform(),
         }
@@ -171,20 +189,12 @@ fn resolve_converter(
     )
 }
 
-fn open(
+fn convert(
     path: &Path,
     cancel: &AtomicBool,
     progress: Arc<Mutex<vtr_progress::Snapshot>>,
     converter: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<Arc<dyn Session>> {
-    let mut header = Vec::with_capacity(8);
-    std::fs::File::open(path)
-        .with_context(|| format!("open {}", path.display()))?
-        .take(8)
-        .read_to_end(&mut header)?;
-    if header.starts_with(&vtr::framing::MAGIC) {
-        return OpenSpec::Path(path.into()).open();
-    }
     ensure!(!cancel.load(Ordering::Relaxed), "conversion cancelled");
     let converter = converter()?;
     let directory = tempfile::Builder::new()
@@ -353,10 +363,10 @@ mod tests {
             &path,
         )
         .unwrap();
-        let session = open(&path, &AtomicBool::new(false), Arc::default(), || {
-            panic!("VTR must open directly")
-        })
-        .unwrap();
+        let mut app = volna_core::App::new();
+        app.open_path(path);
+        drain(&mut app, &mut Imports::default());
+        let session = app.doc.session(TraceId::A).unwrap();
         assert_eq!(session.info().name, "already converted.fst");
         assert!(session.info().signal_count > 0);
     }
@@ -394,8 +404,8 @@ mod tests {
             resolve_converter(&executable, &built_converter, Some(&search_path)).unwrap(),
             built_converter
         );
-        let error = open(
-            &fixture("values.fst"),
+        let error = convert(
+            &fixture("pipeline.kanata"),
             &AtomicBool::new(false),
             Arc::default(),
             || Ok(directory.path().join("missing tool")),
@@ -431,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn real_converter_imports_fst_and_compressed_kanata_and_restores_original_paths() {
+    fn opens_native_fst_and_converted_compressed_kanata_and_restores_original_paths() {
         use std::io::Write;
         use volna_core::workspace::{
             Workspace,
@@ -489,7 +499,7 @@ mod tests {
                 .doc
                 .traces()
                 .iter()
-                .all(|slot| slot.session().unwrap().format() == Some("VTR"))
+                .all(|slot| slot.session().unwrap().format() == Some("FST"))
         );
         assert_eq!(
             Path::new(&reopened.doc.traces().iter().nth(1).unwrap().source)
@@ -535,9 +545,9 @@ mod tests {
             app.doc.session(TraceId::A).unwrap().info().name,
             "pipeline.LOG.GZ"
         );
-        let corrupt = directory.path().join("bad.fst");
+        let corrupt = directory.path().join("bad.kanata");
         std::fs::write(&corrupt, b"not a recording").unwrap();
-        let error = open(
+        let error = convert(
             &corrupt,
             &AtomicBool::new(false),
             Arc::default(),
@@ -609,8 +619,8 @@ mod tests {
         #[test]
         fn arguments_are_literal_and_temporary_files_follow_shared_readers() {
             let directory = tempfile::tempdir().unwrap();
-            let input = directory.path().join("import ';$(touch unwanted).fst");
-            std::fs::copy(fixture("values.fst"), &input).unwrap();
+            let input = directory.path().join("import ';$(touch unwanted).kanata");
+            std::fs::copy(fixture("pipeline.kanata"), &input).unwrap();
             let output_log = directory.path().join("output");
             let expected = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../volna-trace/tests/fixtures/values.vtr");
@@ -623,12 +633,12 @@ mod tests {
                     quote(&expected)
                 ),
             );
-            let a = open(&input, &AtomicBool::new(false), Arc::default(), || {
+            let a = convert(&input, &AtomicBool::new(false), Arc::default(), || {
                 Ok(tool.clone())
             })
             .unwrap();
             let a_path = PathBuf::from(std::fs::read_to_string(&output_log).unwrap());
-            let b = open(&input, &AtomicBool::new(false), Arc::default(), || Ok(tool)).unwrap();
+            let b = convert(&input, &AtomicBool::new(false), Arc::default(), || Ok(tool)).unwrap();
             let b_path = PathBuf::from(std::fs::read_to_string(&output_log).unwrap());
             assert_ne!(a_path, b_path);
             let hierarchy = a.hierarchy().clone();
@@ -667,8 +677,8 @@ mod tests {
                     quote(&output_log)
                 ),
             );
-            let error = open(
-                &fixture("values.fst"),
+            let error = convert(
+                &fixture("pipeline.kanata"),
                 &AtomicBool::new(false),
                 Arc::default(),
                 || Ok(tool),
@@ -691,8 +701,8 @@ mod tests {
                     quote(&output_log)
                 ),
             );
-            let error = open(
-                &fixture("values.fst"),
+            let error = convert(
+                &fixture("pipeline.kanata"),
                 &AtomicBool::new(false),
                 Arc::default(),
                 || Ok(tool),
@@ -718,7 +728,9 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(false));
             let flag = cancel.clone();
             let worker = std::thread::spawn(move || {
-                open(&fixture("values.fst"), &flag, Arc::default(), || Ok(tool))
+                convert(&fixture("pipeline.kanata"), &flag, Arc::default(), || {
+                    Ok(tool)
+                })
             });
             let start = std::time::Instant::now();
             while !output_log.exists() {

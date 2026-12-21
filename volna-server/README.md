@@ -1,11 +1,11 @@
 # Volna server
 
-`volna-server` serves one immutable VTR recording over framed stdin and
+`volna-server` serves one immutable VTR or FST recording over framed stdin and
 stdout. It supplies metadata, selected complete signal histories, complete
 transaction tracks, and raw activity sidecars. Diagnostics go to stderr.
 It uses [`volna-trace`](../volna-trace/README.md) and has no viewer or GUI dependency.
 
-Convert foreign recordings with `vtr convert INPUT OUTPUT` before serving the VTR.
+Pass plain, wrapped or gzip-compressed FST files directly. Convert Kanata with `vtr convert INPUT OUTPUT` before serving the VTR.
 
 ## Build and start
 

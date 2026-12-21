@@ -141,7 +141,16 @@ try {
   );
   assert.deepEqual(converterRequests, [], 'VTR must open without requesting the converter');
 
-  for (const fixture of ['pipeline.fst', 'pipeline.kanata', 'waves.vcd']) {
+  const fst = await readFile(new URL('pipeline.fst', fixtures));
+  for (const [name, bytes] of [['pipeline.fst', fst], ['pipeline.fst.gz', gzipSync(fst)]]) {
+    await open(name, bytes);
+    const saved = await save();
+    assert.equal(saved.traces[0].name, name);
+    assert.ok(saved.traces[0].path.endsWith(name));
+    assert.deepEqual(converterRequests, [], 'FST opens without requesting the converter');
+  }
+
+  for (const fixture of ['pipeline.kanata', 'waves.vcd']) {
     const buffer = await readFile(new URL(fixture, fixtures));
     await open(fixture, buffer);
     const image = await page.evaluate(() => window.convertedImages.at(-1));
@@ -250,9 +259,9 @@ try {
   await open('recovered.kanata', kanata);
   await page.route('**/viewer/converter/*_bg.wasm', (route) => route.abort());
   await page.locator('#recording-file').setInputFiles({
-    name: 'missing.fst',
+    name: 'missing.kanata',
     mimeType: 'application/octet-stream',
-    buffer: await readFile(new URL('pipeline.fst', fixtures))
+    buffer: kanata
   });
   await page.locator('#viewer-error').waitFor();
   assert.equal(await page.evaluate(() => window.importWorkers), 0);
@@ -268,7 +277,7 @@ try {
     const { Conversion, conversionStatus } = await import(`${base}viewer/conversion.js`);
     try {
       await new Conversion().run(
-        { name: 'too-large.fst', size: 256 * 1024 * 1024 + 1 },
+        { name: 'too-large.kanata', size: 256 * 1024 * 1024 + 1 },
         conversionStatus
       );
     } catch (error) {

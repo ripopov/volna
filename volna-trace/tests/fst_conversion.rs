@@ -124,19 +124,25 @@ fn declarations_aliases_and_every_sample_match_the_fst_decoder() {
 
 #[test]
 fn surfer_fst_types_loads() {
-    let session = converted(std::fs::read(fixture("fst_types.fst")).unwrap()).unwrap();
-    let signals: Vec<_> = session.hierarchy().vars().map(|v| v.signal).collect();
-    assert_eq!(signals.len(), 76);
-    for (signal, result) in session.load_signals(&signals) {
-        let history = result.unwrap_or_else(|error| panic!("{signal:?}: {error:#}"));
-        assert!(!history.is_empty(), "{signal:?}");
-        let variable = session
-            .hierarchy()
-            .vars()
-            .find(|v| v.signal == signal)
-            .unwrap();
-        if variable.var_type == "port" {
-            assert!(matches!(history.value(Some(0)), WaveValue::Bytes(bytes) if bytes.len() == 8));
+    for session in [
+        converted(std::fs::read(fixture("fst_types.fst")).unwrap()).unwrap(),
+        OpenSpec::Path(fixture("fst_types.fst")).open().unwrap(),
+    ] {
+        let signals: Vec<_> = session.hierarchy().vars().map(|v| v.signal).collect();
+        assert_eq!(signals.len(), 76);
+        for (signal, result) in session.load_signals(&signals) {
+            let history = result.unwrap_or_else(|error| panic!("{signal:?}: {error:#}"));
+            assert!(!history.is_empty(), "{signal:?}");
+            let variable = session
+                .hierarchy()
+                .vars()
+                .find(|v| v.signal == signal)
+                .unwrap();
+            if variable.var_type == "port" {
+                assert!(
+                    matches!(history.value(Some(0)), WaveValue::Bytes(bytes) if bytes.len() == 8)
+                );
+            }
         }
     }
 }
@@ -144,37 +150,43 @@ fn surfer_fst_types_loads() {
 #[test]
 fn equivalent_verilator_traces_agree_at_every_change() {
     for design in ["features", "operators", "pipeline"] {
-        let fst = converted(std::fs::read(fixture(&format!("{design}.fst"))).unwrap()).unwrap();
-        let vtr = OpenSpec::Path(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{design}.vtr")),
-        )
-        .open()
-        .unwrap();
-        assert_eq!(fst.info().timescale, vtr.info().timescale);
-        let signals: Vec<_> = fst.hierarchy().vars().map(|v| v.signal).collect();
-        let histories = fst.load_signals(&signals);
-        for (id, variable) in fst.hierarchy().vars().enumerate() {
-            let name = fst.hierarchy().full_name(id);
-            let other = vtr
-                .hierarchy()
-                .vars()
-                .enumerate()
-                .find(|(i, _)| vtr.hierarchy().full_name(*i) == name)
-                .unwrap_or_else(|| panic!("missing {name}"));
-            assert_eq!(variable.shape, other.1.shape);
-            let a = histories[id].1.as_ref().unwrap();
-            let b = vtr.load_signal(other.1.signal).unwrap();
-            let times = (0..a.len())
-                .map(|i| a.time(i))
-                .chain((0..b.len()).map(|i| b.time(i)));
-            for time in times {
-                let left = a.value(a.index_at(time));
-                let right = b.value(b.index_at(time));
-                if matches!((&left, &right), (WaveValue::Real(a), WaveValue::Real(b)) if a.is_nan() && b.is_nan())
-                {
-                    continue;
+        let path = fixture(&format!("{design}.fst"));
+        for fst in [
+            converted(std::fs::read(&path).unwrap()).unwrap(),
+            OpenSpec::Path(path).open().unwrap(),
+        ] {
+            let vtr = OpenSpec::Path(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("tests/fixtures/{design}.vtr")),
+            )
+            .open()
+            .unwrap();
+            assert_eq!(fst.info().timescale, vtr.info().timescale);
+            let signals: Vec<_> = fst.hierarchy().vars().map(|v| v.signal).collect();
+            let histories = fst.load_signals(&signals);
+            for (id, variable) in fst.hierarchy().vars().enumerate() {
+                let name = fst.hierarchy().full_name(id);
+                let other = vtr
+                    .hierarchy()
+                    .vars()
+                    .enumerate()
+                    .find(|(i, _)| vtr.hierarchy().full_name(*i) == name)
+                    .unwrap_or_else(|| panic!("missing {name}"));
+                assert_eq!(variable.shape, other.1.shape);
+                let a = histories[id].1.as_ref().unwrap();
+                let b = vtr.load_signal(other.1.signal).unwrap();
+                let times = (0..a.len())
+                    .map(|i| a.time(i))
+                    .chain((0..b.len()).map(|i| b.time(i)));
+                for time in times {
+                    let left = a.value(a.index_at(time));
+                    let right = b.value(b.index_at(time));
+                    if matches!((&left, &right), (WaveValue::Real(a), WaveValue::Real(b)) if a.is_nan() && b.is_nan())
+                    {
+                        continue;
+                    }
+                    assert_eq!(left, right, "{design}: {name} at {time}");
                 }
-                assert_eq!(left, right, "{design}: {name} at {time}");
             }
         }
     }
@@ -183,6 +195,14 @@ fn equivalent_verilator_traces_agree_at_every_change() {
 #[test]
 fn malformed_images_report_errors() {
     for bytes in [vec![], b"not a trace".to_vec(), vec![0; 9]] {
+        assert!(
+            OpenSpec::Bytes {
+                name: "corrupt.fst".into(),
+                bytes: bytes.clone()
+            }
+            .open()
+            .is_err()
+        );
         assert!(converted(bytes).is_err());
     }
 }
@@ -197,6 +217,14 @@ fn truncated_sections_and_overflowing_lengths_return_errors() {
         let mut bytes = original.to_vec();
         let offset = 330;
         bytes[offset + 1..offset + 9].copy_from_slice(&size.to_be_bytes());
+        assert!(
+            OpenSpec::Bytes {
+                name: "corrupt.fst".into(),
+                bytes: bytes.clone()
+            }
+            .open()
+            .is_err()
+        );
         assert!(converted(bytes).is_err());
     }
 }
@@ -241,6 +269,14 @@ fn unsupported_time_and_dump_metadata_is_explicit_even_when_wrapped() {
         wrapped.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
         wrapped.extend_from_slice(&compressed);
         for image in [bytes, wrapped] {
+            let direct = OpenSpec::Bytes {
+                name: "input.fst".into(),
+                bytes: image.clone(),
+            }
+            .open()
+            .err()
+            .expect("unsupported metadata");
+            assert!(direct.to_string().contains(expected), "{direct:#}");
             let error = converted(image).err().expect("unsupported metadata");
             assert!(error.to_string().contains(expected), "{error:#}");
         }

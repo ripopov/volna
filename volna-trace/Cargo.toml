@@ -9,6 +9,8 @@ readme = "README.md"
 description = "Standalone immutable trace access and complete-object remote loading"
 
 [dependencies]
+fst-reader = "0.17"
+flate2 = "1"
 vtr.workspace = true
 anyhow = "1"
 rayon = "1"
@@ -23,8 +25,6 @@ testing = []
 [dev-dependencies]
 crc32fast = "1"
 vtr-convert = { version = "0.1.0", path = "../vtr/vtr-convert" }
-fst-reader = "0.17"
-flate2 = "1"
 tempfile.workspace = true
 serde_json = "1"
 volna-trace = { version = "0.2.0", path = ".", features = ["testing"] }

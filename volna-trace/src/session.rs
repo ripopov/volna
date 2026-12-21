@@ -1,6 +1,10 @@
 //! Recording access shared by local and remote loaders.
 
+use crate::remote::memory::MemoryBudget;
 use std::sync::Arc;
+
+mod foreign;
+mod fst;
 
 use crate::data::{Hierarchy, SignalHistory, SignalRef, TraceInfo};
 
@@ -303,6 +307,17 @@ pub enum OpenSpec {
     },
 }
 
+#[derive(Debug)]
+pub struct KanataImportRequired;
+
+impl std::fmt::Display for KanataImportRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kanata 0004 requires conversion with vtr convert")
+    }
+}
+
+impl std::error::Error for KanataImportRequired {}
+
 impl OpenSpec {
     #[must_use]
     pub fn name(&self) -> String {
@@ -327,32 +342,53 @@ impl OpenSpec {
     }
 
     pub fn open(self) -> anyhow::Result<Arc<dyn Session>> {
+        self.open_inner(None, &mut |_, _| Ok(()))
+    }
+
+    /// The callback receives progress within the current phase and an optional total. Returning an
+    /// error cancels the open and releases any partially decoded storage.
+    pub fn open_with(
+        self,
+        budget: Option<&MemoryBudget>,
+        mut progress: impl FnMut(u64, Option<u64>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Arc<dyn Session>> {
+        self.open_inner(budget, &mut progress)
+    }
+
+    fn open_inner(
+        self,
+        budget: Option<&MemoryBudget>,
+        progress: &mut foreign::Progress<'_>,
+    ) -> anyhow::Result<Arc<dyn Session>> {
         match self {
             OpenSpec::Remote { .. } => {
                 anyhow::bail!("remote opening requires the asynchronous executor")
             }
             #[cfg(not(target_family = "wasm"))]
-            OpenSpec::Path(p) => {
-                use std::io::Read;
-                let mut prefix = Vec::with_capacity(8);
-                std::fs::File::open(&p)?.take(8).read_to_end(&mut prefix)?;
-                ensure_vtr(&prefix)?;
-                Ok(Arc::new(LocalSession::open(&p)?))
+            OpenSpec::Path(path) => {
+                use std::io::{ErrorKind, Read};
+                let mut file = std::fs::File::open(&path)?;
+                let mut prefix = [0; vtr::framing::MAGIC.len()];
+                match file.read_exact(&mut prefix) {
+                    Ok(()) if prefix == vtr::framing::MAGIC => {
+                        drop(file);
+                        return Ok(Arc::new(LocalSession::open(&path)?));
+                    }
+                    Err(error) if error.kind() != ErrorKind::UnexpectedEof => {
+                        return Err(error.into());
+                    }
+                    _ => {}
+                }
+                foreign::from_file(path, file, budget, progress)
             }
             OpenSpec::Bytes { name, bytes } => {
-                ensure_vtr(&bytes)?;
-                Ok(Arc::new(LocalSession::from_bytes(name, bytes)?))
+                if bytes.starts_with(&vtr::framing::MAGIC) {
+                    return Ok(Arc::new(LocalSession::from_bytes(name, bytes)?));
+                }
+                foreign::from_bytes(name, bytes, budget, progress)
             }
         }
     }
-}
-
-fn ensure_vtr(bytes: &[u8]) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        bytes.starts_with(&vtr::framing::MAGIC),
-        "unsupported trace format: expected VTR; convert foreign recordings with `vtr convert INPUT OUTPUT` before opening"
-    );
-    Ok(())
 }
 
 pub enum LoadRequest<Tag = u64> {

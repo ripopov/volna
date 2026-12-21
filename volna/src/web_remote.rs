@@ -81,6 +81,7 @@ impl Workspace {
                 trace,
                 generation,
                 spec: OpenSpec::Remote { limits, .. },
+                ..
             } => {
                 self.remote = None;
                 let result = (|| {

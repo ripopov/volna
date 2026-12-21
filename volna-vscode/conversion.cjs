@@ -112,7 +112,7 @@ function convert(executable, input, output, signal, progress, spawnChild) {
 }
 
 async function prepareTrace(vscode, context, uri, signal, spawnChild = spawn) {
-  if (!/\.(fst|kanata|log)(\.gz)?$/i.test(uri.fsPath))
+  if (!/\.(kanata|log)(\.gz)?$/i.test(uri.fsPath))
     return { path: uri.fsPath, dispose: async () => {} };
   signal.throwIfAborted();
   const directory = await fs.mkdtemp(path.join(tmpdir(), "volna-import-"));

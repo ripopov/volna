@@ -393,6 +393,7 @@ impl Document {
             trace: TraceId::A,
             generation,
             spec,
+            budget: None,
         });
     }
 
@@ -413,6 +414,7 @@ impl Document {
             trace: id,
             generation,
             spec,
+            budget: None,
         });
         Ok(id)
     }
@@ -989,6 +991,13 @@ impl Document {
     }
 
     pub fn take_requests(&mut self) -> Vec<LoadRequest> {
+        self.take_requests_with_budget(None)
+    }
+
+    pub(crate) fn take_requests_with_budget(
+        &mut self,
+        budget: Option<&volna_trace::remote::memory::MemoryBudget>,
+    ) -> Vec<LoadRequest> {
         // Limit concurrent raw pages and keep excess requests cancellable
         // instead of occupying host workers with blocked jobs.
         const MAX_DECODES: usize = 2;
@@ -1017,6 +1026,10 @@ impl Document {
             })
             .collect::<Vec<_>>();
         requests.retain_mut(|request| match request {
+            LoadRequest::Open { budget: target, .. } => {
+                *target = budget.cloned();
+                true
+            }
             LoadRequest::Trace(TraceRequest::Signals {
                 tag,
                 generation,

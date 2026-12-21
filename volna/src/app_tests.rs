@@ -444,8 +444,8 @@ fn native_import_status_and_errors_remain_usable_across_themes_and_zoom(cx: &mut
     use gpui_kit::{VisualTestContext, size};
     init(cx);
     let diagnostic = format!(
-        "Cannot convert recording.fst to VTR (exit status: 2).\n{}",
-        "invalid FST section in source recording\n".repeat(50)
+        "Cannot convert recording.kanata to VTR (exit status: 2).\n{}",
+        "invalid Kanata row in source recording\n".repeat(50)
     );
     for dark in [true, false] {
         for width in [800.0, 360.0] {
@@ -464,7 +464,7 @@ fn native_import_status_and_errors_remain_usable_across_themes_and_zoom(cx: &mut
                     crate::theme::set_zoom(zoom, cx);
                     ws.app.sidebar_visible = width >= 800.0;
                     ws.app
-                        .open_path("recording with a long original source name.fst".into());
+                        .open_path("recording with a long original source name.kanata".into());
                     let request = ws.app.take_requests().remove(0);
                     let work = ws.native_imports.prepare(request);
                     ws.native_imports.set_progress(
@@ -479,8 +479,8 @@ fn native_import_status_and_errors_remain_usable_across_themes_and_zoom(cx: &mut
                         },
                     );
                     assert_eq!(
-                        ws.loading_message("recording.fst"),
-                        "Converting recording.fst to VTR…"
+                        ws.loading_message("recording.kanata"),
+                        "Loading recording.kanata…"
                     );
                     ws.after(None, cx);
                     work

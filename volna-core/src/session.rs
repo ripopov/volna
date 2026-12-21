@@ -88,6 +88,7 @@ pub enum LoadRequest {
         trace: TraceId,
         generation: u64,
         spec: OpenSpec,
+        budget: Option<MemoryBudget>,
     },
     Sizes {
         trace: TraceId,
@@ -493,10 +494,11 @@ impl LoadRequest {
                 trace,
                 generation,
                 spec,
+                budget,
             } => LoadResult::Opened {
                 trace,
                 generation,
-                result: spec.open(),
+                result: spec.open_with(budget.as_ref(), |_, _| Ok(())),
             },
             LoadRequest::Sizes {
                 trace,
