@@ -877,7 +877,7 @@ impl Workspace {
                         #[cfg(not(target_family = "wasm"))]
                         self.trace_opened(trace_uri);
                         #[cfg(target_family = "wasm")]
-                        drop(trace_uri);
+                        crate::web::trace_opened(&trace_uri);
                     }
                     Event::OpenRecent(entry) => {
                         #[cfg(not(target_family = "wasm"))]

@@ -385,6 +385,9 @@ pub mod web {
     pub fn workspace_dialog(save: bool) {
         post(serde_json::json!({"type": if save { "saveWorkspaceAs" } else { "openWorkspace" }}));
     }
+    pub fn trace_opened(trace_uri: &str) {
+        post(serde_json::json!({"type":"traceOpened", "traceUri":trace_uri}));
+    }
     pub fn trace_closed(trace_uri: &str) {
         post(serde_json::json!({"type":"closeTrace", "traceUri":trace_uri}));
     }

@@ -208,6 +208,10 @@ window.volnaWorkspace = json => {
       }
     } catch (cause) { failure = `Workspace storage failed: ${cause.message}`; }
     viewer.workspace_message(JSON.stringify({ type: 'saved', ticket: message.ticket, error: failure }));
+  } else if (message.type === 'traceOpened' && pendingLocal && message.traceUri === currentTraceUri) {
+    document.body.dataset.localTraceOpened = pendingLocal;
+    pendingLocal = null;
+    status.hidden = true;
   } else if (message.type === 'closeTrace' && message.traceUri === currentTraceUri) {
     pendingLocal = null;
     currentTraceUri = null;
@@ -216,6 +220,7 @@ window.volnaWorkspace = json => {
   } else if (message.type === 'openError' && pendingLocal) {
     showError(`Could not open ${pendingLocal}: ${message.text}`);
     pendingLocal = null;
+    currentTraceUri = null;
   } else if (message.type === 'notice') {
     showError(message.text);
   } else if (message.type === 'openWorkspace') {
@@ -245,11 +250,6 @@ window.volnaReady = () => {
 
 window.volnaViewerState = state => {
   window.volnaCurrentState = state;
-  if (pendingLocal) {
-    document.body.dataset.localTraceOpened = pendingLocal;
-    pendingLocal = null;
-    status.hidden = true;
-  }
   if (pendingSample && /^panel=\d+ pipeline .* ready /m.test(state)
       && /^panel=\d+ transaction .* ready /m.test(state)
       && /^panel=\d+ table .*rows=[1-9]\d*/m.test(state)) {

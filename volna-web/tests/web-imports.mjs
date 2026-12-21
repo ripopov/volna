@@ -152,6 +152,17 @@ try {
     }
   }
 
+  await page.locator('#recording-file').setInputFiles({
+    name: 'broken.vcd.gz',
+    mimeType: 'application/octet-stream',
+    buffer: gzipSync(Buffer.from('$var wire 1 ! clk $end $enddefinitions $end #1 0?'))
+  });
+  await page.locator('#viewer-error').waitFor();
+  assert.match(await page.locator('#viewer-error').innerText(), /broken.vcd.gz.*undeclared VCD/);
+  assert.equal(await page.locator('body').getAttribute('data-local-trace-opened'), null);
+  await open('recovered.vcd', await readFile(new URL('waves.vcd', fixtures)));
+  assert.deepEqual(converterRequests, []);
+
   {
     const fixture = 'pipeline.kanata';
     const buffer = await readFile(new URL(fixture, fixtures));
