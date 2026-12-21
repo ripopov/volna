@@ -1,7 +1,7 @@
 {
   "name": "volna",
   "displayName": "Volna Waveform Viewer",
-  "description": "View VTR, FST, and Kanata recordings with the GPUI waveform viewer, bundled trace server, and converter.",
+  "description": "View VTR, FST, VCD, and Kanata recordings with the GPUI waveform viewer, bundled trace server, and converter.",
   "version": "0.1.2",
   "publisher": "vtr",
   "license": "MIT",

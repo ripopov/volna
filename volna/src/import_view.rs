@@ -1,4 +1,4 @@
-//! Conversion status uses the same progress records as the terminal host.
+//! Open status uses the same progress records as the terminal host.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::prelude::*;
@@ -19,7 +19,7 @@ impl Workspace {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let progress = self.native_imports.snapshot(trace)?;
+        let progress = self.imports.snapshot(trace)?;
         let t = *theme(cx);
         let phase = if progress.phase == Phase::Complete {
             "Opening VTR"
@@ -112,6 +112,10 @@ impl Workspace {
                         .flex_col()
                         .gap_1()
                         .child(size("Input file", progress.input_bytes))
+                        .when(
+                            progress.phase == Phase::Reading && progress.total.is_none(),
+                            |view| view.child(size("Read", progress.completed)),
+                        )
                         .when(progress.output_bytes > 0, |view| {
                             view.child(size("Output VTR", progress.output_bytes))
                         }),

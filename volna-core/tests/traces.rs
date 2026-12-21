@@ -749,3 +749,28 @@ fn open_workspace_flushes_the_old_one_before_changing_traces() {
     assert_eq!(restored[0].0, old);
     assert_eq!(restored[0].1["traces"][1]["path"], "y.vtr");
 }
+
+#[test]
+fn cancelling_an_open_closes_the_original_resource_and_ignores_late_results() {
+    let mut app = App::new();
+    let trace_uri = "file:///recording.vcd".to_owned();
+    app.open_resource(
+        OpenSpec::Bytes {
+            name: "recording.vcd".into(),
+            bytes: include_bytes!("../../vtr/vtr-convert/tests/fixtures/waves.vcd").to_vec(),
+        },
+        trace_uri.clone(),
+    );
+    let pending = app
+        .take_requests()
+        .into_iter()
+        .find(|r| matches!(r, LoadRequest::Open { .. }))
+        .unwrap();
+    app.handle(Command::CloseTrace);
+    assert!(
+        app.take_events()
+            .contains(&Event::TraceClosed { trace_uri })
+    );
+    app.deliver(pending.perform());
+    assert!(app.trace_chips().is_empty());
+}

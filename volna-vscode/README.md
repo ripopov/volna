@@ -1,11 +1,11 @@
 # Volna for VS Code
 
 VS Code opens `.vtr` files in Volna's read-only waveform editor by default. Use
-**Volna: Open Waveform Viewer** from the Command Palette to open FST or Kanata
+**Volna: Open Waveform Viewer** from the Command Palette to open FST, VCD or Kanata
 recordings. Kanata imports accept `.kanata`, `.log`, and their gzip-compressed
-forms. FST files can use `.fst` and `.fst.gz`.
+forms. FST and VCD files can be plain or gzip-compressed.
 
-The GPUI viewer runs in the webview. The bundled `volna-server` reads VTR and FST on the
+The GPUI viewer runs in the webview. The bundled `volna-server` reads VTR, FST and VCD on the
 workspace host, including Remote SSH workspaces. The bundled `vtr` CLI converts
 Kanata before the server starts.
 
@@ -14,7 +14,7 @@ notification shows the phase, phase percentage when measurable, input file size,
 and current VTR size on disk. The converted VTR stays in a private temporary
 directory until the server stops. Closing the editor, replacing an open request,
 or encountering an error stops its child processes and removes temporary files.
-VTR and FST open directly. Source files are never overwritten.
+VTR, FST and VCD open directly. Source files are never overwritten.
 
 Viewer commands, VS Code themes, resource settings, and saved `.volna.json`
 workspaces pass through the extension host. Settings and saved workspaces retain
@@ -71,7 +71,7 @@ architectures and contents, asset dependencies, and license integrity.
 
 On Linux, `npm run test:vsix` installs the built package into an isolated VS Code
 profile. It checks that a plain log opens as text, VTR opens in Volna by default,
-and FST, Kanata, and compressed Kanata open when explicitly directed to Volna.
+and FST, compressed VCD, Kanata, and compressed Kanata open when explicitly directed to Volna.
 It requires `code` and `xvfb-run`; Playwright connects to that VS Code process.
 Set `VOLNA_CODE` to use another VS Code binary.
 The test verifies the bundled tools, trace metadata, rendered viewer frames,

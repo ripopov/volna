@@ -48,6 +48,8 @@ async function pickTrace(vscode) {
         "vtr",
         "fst",
         "fst.gz",
+        "vcd",
+        "vcd.gz",
         "kanata",
         "kanata.gz",
         "log",

@@ -12,11 +12,13 @@ fn main() {
 fn run() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let Some(path) = args.next() else {
-        anyhow::bail!("usage: volna-server <trace.vtr|trace.fst|trace.fst.gz>");
+        anyhow::bail!(
+            "usage: volna-server <trace.vtr|trace.fst|trace.fst.gz|trace.vcd|trace.vcd.gz>"
+        );
     };
     if path == "--help" {
         println!(
-            "Usage: volna-server <trace.vtr|trace.fst|trace.fst.gz>\n\nServes one immutable recording over framed stdin/stdout. Diagnostics use stderr."
+            "Usage: volna-server <trace.vtr|trace.fst|trace.fst.gz|trace.vcd|trace.vcd.gz>\n\nServes one immutable recording over framed stdin/stdout. Diagnostics use stderr."
         );
         return Ok(());
     }

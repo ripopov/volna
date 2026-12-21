@@ -274,9 +274,9 @@ test("superseded conversions cannot launch a stale server or remove the new reco
   await assert.rejects(fs.access(path.dirname(newOutput)), { code: "ENOENT" });
 });
 
-test("VTR and FST open directly and Kanata imports convert", async () => {
+test("VTR, FST, and VCD open directly and Kanata imports convert", async () => {
   const f = fixture();
-  for (const suffix of ["vtr", "fst", "FST.GZ"]) {
+  for (const suffix of ["vtr", "fst", "FST.GZ", "vcd", "VCD.GZ"]) {
     const direct = { ...f.uri, fsPath: `/remote/direct.${suffix}` };
     const recording = await prepareTrace(
       f.vscode,

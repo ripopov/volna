@@ -32,7 +32,7 @@ async function freePort() {
 }
 
 test(
-  "installed VSIX opens VTR, FST, and Kanata with its bundled tools",
+  "installed VSIX opens VTR, FST, VCD, and Kanata with its bundled tools",
   { timeout: 300000 },
   async (t) => {
     assert.equal(

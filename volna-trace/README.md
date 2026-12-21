@@ -1,6 +1,14 @@
-`volna-trace` loads immutable VTR and FST recordings from local files, in-memory images, or remote servers through a common API.
+`volna-trace` loads immutable VTR, FST and VCD recordings from local files, in-memory images, or remote servers through a common API.
 It offers hierarchy metadata, complete signal histories, transaction tracks, and activity indexes, with memory budgeting
 and cooperative remote decoding. Hosts manage background execution, server connections, and packet transport.
+
+VCD sessions read plain or gzip-compressed input once at open. Histories keep 64-bit
+timestamps, packed four-state logic, real values and byte strings. Aliases share a
+history. Selecting signals requires no source access. The default 2 GiB budget must
+fit all histories and opening scratch space. Use `OpenSpec::open_with` to set a
+budget, track uncompressed bytes read or cancel the scan. Digital values are unknown
+before the first assignment and during dump gaps. VCD events keep repeated pulses
+at the same timestamp.
 
 FST sessions expose waveforms. Opening reads metadata and section boundaries. A batch of
 selected handles shares one filtered decode and aliases share the resulting history.

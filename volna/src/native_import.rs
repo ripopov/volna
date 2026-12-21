@@ -1,6 +1,5 @@
-//! Cancellable native opens and Kanata conversion.
+//! Desktop fallback for recordings that require the Kanata converter.
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -11,140 +10,14 @@ use std::sync::{
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use volna_core::session::{LoadRequest, LoadResult};
-use volna_core::trace::TraceId;
-use volna_trace::session::{LocalSession, OpenSpec, Session};
+use volna_trace::session::{LocalSession, Session};
 
-#[derive(Default)]
-pub(crate) struct Imports {
-    pending: BTreeMap<(TraceId, u64), Cancellation>,
-}
-
-impl Imports {
-    pub fn retain_current(&mut self, doc: &volna_core::document::Document) {
-        self.pending.retain(|&(trace, generation), _| {
-            doc.traces()
-                .get(trace)
-                .is_some_and(|slot| slot.generation() == generation)
-        });
-    }
-
-    #[cfg(test)]
-    pub fn converting(&self, trace: TraceId) -> bool {
-        self.pending.keys().any(|&(id, _)| id == trace)
-    }
-
-    pub fn snapshot(&self, trace: TraceId) -> Option<vtr_progress::Snapshot> {
-        self.pending
-            .iter()
-            .find(|((id, _), _)| *id == trace)
-            .map(|(_, job)| job.progress.lock().expect("import progress lock").clone())
-    }
-
-    pub fn active(&self) -> Vec<TraceId> {
-        self.pending.keys().map(|&(trace, _)| trace).collect()
-    }
-
-    #[cfg(test)]
-    pub fn set_progress(&self, trace: TraceId, snapshot: vtr_progress::Snapshot) {
-        let job = self
-            .pending
-            .iter()
-            .find(|((id, _), _)| *id == trace)
-            .unwrap()
-            .1;
-        *job.progress.lock().unwrap() = snapshot;
-    }
-
-    pub fn finish(&mut self, result: &LoadResult) {
-        if let LoadResult::Opened {
-            trace, generation, ..
-        } = result
-        {
-            self.pending.remove(&(*trace, *generation));
-        }
-    }
-
-    pub fn prepare(
-        &mut self,
-        request: LoadRequest,
-    ) -> impl FnOnce() -> LoadResult + Send + 'static + use<> {
-        let cancel = match &request {
-            LoadRequest::Open {
-                trace,
-                generation,
-                spec: OpenSpec::Path(path),
-                ..
-            } if is_import(path) => {
-                let cancellation = Cancellation::default();
-                cancellation
-                    .progress
-                    .lock()
-                    .expect("import progress lock")
-                    .input_bytes = std::fs::metadata(path).map_or(0, |m| m.len());
-                let flag = cancellation.cancel.clone();
-                let progress = cancellation.progress.clone();
-                self.pending.insert((*trace, *generation), cancellation);
-                Some((flag, progress))
-            }
-            _ => None,
-        };
-        move || match (request, cancel) {
-            (
-                LoadRequest::Open {
-                    trace,
-                    generation,
-                    spec: OpenSpec::Path(path),
-                    budget,
-                },
-                Some((cancel, progress)),
-            ) => LoadResult::Opened {
-                trace,
-                generation,
-                result: OpenSpec::Path(path.clone())
-                    .open_with(budget.as_ref(), |completed, total| {
-                        ensure!(!cancel.load(Ordering::Relaxed), "open cancelled");
-                        let mut status = progress.lock().expect("import progress lock");
-                        status.phase = vtr_progress::Phase::Reading;
-                        status.completed = completed;
-                        status.total = total;
-                        Ok(())
-                    })
-                    .or_else(|error| {
-                        if error.is::<volna_trace::session::KanataImportRequired>() {
-                            convert(&path, &cancel, progress, converter_path)
-                        } else {
-                            Err(error)
-                        }
-                    }),
-            },
-            (request, _) => request.perform(),
-        }
-    }
-}
-
-#[derive(Default)]
-struct Cancellation {
-    cancel: Arc<AtomicBool>,
+pub(crate) fn kanata(
+    path: &Path,
+    cancel: &AtomicBool,
     progress: Arc<Mutex<vtr_progress::Snapshot>>,
-}
-
-impl Drop for Cancellation {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
-fn is_import(path: &Path) -> bool {
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let name = name.strip_suffix(".gz").unwrap_or(&name);
-    [".fst", ".kanata", ".log"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
+) -> Result<Arc<dyn Session>> {
+    convert(path, cancel, progress, converter_path)
 }
 
 fn converter_path() -> Result<PathBuf> {
@@ -322,6 +195,10 @@ impl Drop for ConverterChild {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::imports::Imports;
+    use volna_core::session::LoadResult;
+    use volna_core::trace::TraceId;
+    use volna_trace::session::OpenSpec;
 
     fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))

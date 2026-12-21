@@ -1,21 +1,21 @@
 //! FST metadata stays with the decoder. Only requested histories leave the loading worker.
 
-mod history;
 mod sections;
 
 use anyhow::{Context, Result, ensure};
 use fst_reader::{
-    FstFilter, FstHierarchyEntry as Entry, FstReader, FstSignalHandle, FstVarType, ReadSignalsError,
+    FstFilter, FstHierarchyEntry as Entry, FstReader, FstSignalHandle, FstSignalValue, FstVarType,
+    ReadSignalsError,
 };
 use std::sync::{Arc, Mutex};
 
 use super::foreign::{Input, Progress};
+use super::history::History;
 use super::{Hierarchy, MemoryBudget, Session, SignalHistory, SignalLoads, SignalRef, TraceInfo};
 use crate::data::hierarchy_columns::ColumnBuilder;
 use crate::data::source::EnumTable;
 use crate::data::{SignalShape, VariableView};
 use crate::remote::memory::Reservation;
-use history::History;
 
 type Reader = FstReader<Box<dyn Input>>;
 
@@ -230,7 +230,7 @@ impl FstSession {
         };
         let mut histories = selected
             .iter()
-            .map(|h| History::new(self.shapes[h.get_index()], &budget))
+            .map(|h| History::<9>::new(self.shapes[h.get_index()], &budget))
             .collect::<Result<Vec<_>>>()?;
         if !selected.is_empty() {
             decode(|| {
@@ -246,7 +246,16 @@ impl FstSession {
                             "FST change outside recording range"
                         );
                         let index = slot(handle.get_index()).context("unexpected FST signal")?;
-                        histories[index].push(time, value)
+                        let history = &mut histories[index];
+                        match value {
+                            FstSignalValue::Real(v) => history.real(time, v),
+                            FstSignalValue::String(bytes)
+                                if history.shape() == SignalShape::Text =>
+                            {
+                                history.text(time, bytes)
+                            }
+                            FstSignalValue::String(bytes) => history.logic(time, bytes),
+                        }
                     })
                     .map_err(|e| match e {
                         ReadSignalsError::CallbackError(err) => err,

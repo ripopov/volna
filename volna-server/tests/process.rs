@@ -446,12 +446,13 @@ fn kanata_returns_an_actionable_open_error() {
 }
 
 #[test]
-fn vtr_and_fst_process_histories_match_local_values_and_aliases() {
+fn native_process_histories_match_local_values_and_aliases() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     for file in [
         "volna-trace/tests/fixtures/picorv32.vtr",
         "volna-trace/tests/fixtures/features.vtr",
         "volna-trace/tests/fixtures/wide.fst",
+        "vtr/vtr-convert/tests/fixtures/waves.vcd",
         "vtr/vtr-convert/tests/fixtures/values.fst",
         "vtr/vtr-convert/tests/fixtures/values-wrapped.fst",
     ] {

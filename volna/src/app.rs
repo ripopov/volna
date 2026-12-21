@@ -295,8 +295,7 @@ pub struct Workspace {
     pub(crate) remote: Option<crate::web_remote::Bridge>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) native_store: Option<crate::native_workspace::Store>,
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) native_imports: crate::native_import::Imports,
+    pub(crate) imports: crate::imports::Imports,
     pub(crate) dock: Option<Entity<crate::dock::DockHost>>,
     pub(crate) panel_focus_pending: bool,
     compact_hierarchy: bool,
@@ -732,8 +731,7 @@ impl Workspace {
             remote: None,
             #[cfg(not(target_family = "wasm"))]
             native_store: None,
-            #[cfg(not(target_family = "wasm"))]
-            native_imports: Default::default(),
+            imports: Default::default(),
             dock: None,
             panel_focus_pending: false,
             compact_hierarchy: false,
@@ -1047,12 +1045,10 @@ impl Workspace {
     }
 
     fn run_requests(&mut self, cx: &mut Context<Self>) {
-        #[cfg(not(target_family = "wasm"))]
-        self.native_imports.retain_current(&self.app.doc);
+        self.imports.retain_current(&self.app.doc);
         #[cfg(target_family = "wasm")]
         self.sync_remote();
         for request in self.app.take_requests() {
-            #[cfg(not(target_family = "wasm"))]
             if let volna_core::session::LoadRequest::Open {
                 trace, generation, ..
             } = &request
@@ -1078,15 +1074,11 @@ impl Workspace {
         request: volna_core::session::LoadRequest,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(not(target_family = "wasm"))]
-        let work = self.native_imports.prepare(request);
-        #[cfg(target_family = "wasm")]
-        let work = move || request.perform();
+        let work = self.imports.prepare(request);
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { work() }).await;
             this.update(cx, |this, cx| {
-                #[cfg(not(target_family = "wasm"))]
-                this.native_imports.finish(&result);
+                this.imports.finish(&result);
                 #[cfg(target_family = "wasm")]
                 let opening = matches!(&result, volna_core::session::LoadResult::Opened { trace, generation, .. }
                     if this.app.doc.traces().get(*trace).is_some_and(|slot| slot.generation() == *generation));
@@ -1785,10 +1777,7 @@ impl Workspace {
         match self.app.trace_state() {
             TraceState::Loaded(_) => self.render_loaded(window, cx),
             TraceState::Loading { name } => {
-                #[cfg(not(target_family = "wasm"))]
                 let progress = self.render_import_progress(TraceId::A, false, cx);
-                #[cfg(target_family = "wasm")]
-                let progress: Option<gpui_kit::AnyElement> = None;
                 div()
                     .id("trace-loading")
                     .debug_selector(|| "trace-loading".into())
@@ -1840,7 +1829,7 @@ impl Workspace {
         let dock = self.render_dock(window, cx).into_any_element();
         #[cfg(not(target_family = "wasm"))]
         {
-            let active = self.native_imports.active();
+            let active = self.imports.active();
             if !active.is_empty() {
                 return div()
                     .size_full()
@@ -2092,9 +2081,9 @@ impl Workspace {
                     .whitespace_normal()
                     .text_center()
                     .child(if cfg!(target_family = "wasm") {
-                        "Choose a VTR, FST, or Kanata recording."
+                        "Choose a VTR, FST, VCD, or Kanata recording."
                     } else {
-                        "Drop a VTR, FST, or Kanata recording here, or choose a file."
+                        "Drop a VTR, FST, VCD, or Kanata recording here, or choose a file."
                     }),
             )
             .when_some(error, |el, e| {
@@ -2463,8 +2452,7 @@ impl Render for Workspace {
             window.request_animation_frame();
         }
         self.after(Some(window), cx);
-        #[cfg(not(target_family = "wasm"))]
-        if !self.native_imports.active().is_empty() {
+        if !self.imports.active().is_empty() {
             window.request_animation_frame();
         }
         #[cfg(not(target_family = "wasm"))]

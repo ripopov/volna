@@ -97,13 +97,12 @@ pub(crate) fn letter_badge(trace: TraceId, cx: &gpui_kit::App) -> impl IntoEleme
 
 impl Workspace {
     fn trace_chip_detail(&self, chip: &TraceChip, full: bool) -> SharedString {
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(progress) = self.native_imports.snapshot(chip.trace) {
+        if let Some(progress) = self.imports.snapshot(chip.trace) {
             return progress
                 .fraction()
                 .map_or_else(
-                    || "converting…".to_owned(),
-                    |f| format!("converting {:.0}%", f * 100.0),
+                    || "loading…".to_owned(),
+                    |f| format!("loading {:.0}%", f * 100.0),
                 )
                 .into();
         }

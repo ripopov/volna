@@ -48,6 +48,7 @@ path = "examples/volna_theme.rs"
 default = []
 
 [dependencies]
+vtr-progress = { version = "0.1.0", path = "../vtr/vtr-progress" }
 volna-trace = { version = "0.2.0", path = "../volna-trace" }
 gpui-kit = { version = "=0.11.0", features = ["profiler"] }
 volna-core = { version = "0.2.0", path = "../volna-core" }
@@ -66,7 +67,6 @@ tempfile = "3"
 url = "2"
 notify = "7"
 vtr.workspace = true
-vtr-progress = { version = "0.1.0", path = "../vtr/vtr-progress" }
 vtr-cli = { version = "0.1.0", path = "../vtr/vtr-cli", artifact = "bin:vtr" }
 gpui-kit = { version = "=0.11.0", features = ["tree-sitter"] }
 

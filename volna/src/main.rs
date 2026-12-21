@@ -18,7 +18,7 @@ fn main() {
     };
     if options.help {
         println!(
-            "usage: volna [TRACE …|WORKSPACE]\n  TRACE: VTR, FST, or Kanata (.kanata, .log, optionally .gz)\n  WORKSPACE: .volna.json or .volna.example.json\n  VTR and FST open directly. Kanata is converted automatically using the vtr executable.\n  Several traces open side by side: the first is A, the next B, …\n  --workspace FILE   load and autosave an explicit workspace\n  --no-workspace     disable workspace reads and writes\n  --config-dir DIR   settings directory (settings.json, state.json, themes/)\nEnvironment: VOLNA_WORKSPACE=off|FILE, VOLNA_CONFIG_DIR=DIR, VOLNA_VTR=EXECUTABLE"
+            "usage: volna [TRACE …|WORKSPACE]\n  TRACE: VTR, FST, VCD, or Kanata (.kanata, .log, optionally .gz)\n  WORKSPACE: .volna.json or .volna.example.json\n  VTR, FST, and VCD open directly. Kanata is converted automatically using the vtr executable.\n  Several traces open side by side: the first is A, the next B, …\n  --workspace FILE   load and autosave an explicit workspace\n  --no-workspace     disable workspace reads and writes\n  --config-dir DIR   settings directory (settings.json, state.json, themes/)\nEnvironment: VOLNA_WORKSPACE=off|FILE, VOLNA_CONFIG_DIR=DIR, VOLNA_VTR=EXECUTABLE"
         );
         return;
     }

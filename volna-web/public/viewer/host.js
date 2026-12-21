@@ -128,12 +128,12 @@ async function openFile(file) {
   status.hidden = false;
   error.hidden = true;
   try {
-    const fst = /\.fst(\.gz)?$/i.test(file.name);
-    const direct = fst || /\.vtr$/i.test(file.name);
-    if (fst && file.size > 256 * 1024 * 1024) {
+    const waveform = /\.(fst|vcd)(\.gz)?$/i.test(file.name);
+    const direct = waveform || /\.vtr$/i.test(file.name);
+    if (waveform && file.size > 256 * 1024 * 1024) {
       throw new Error('The recording exceeds the browser input limit (256 MiB). Use the native app for larger recordings.');
     }
-    if (!direct && !/\.(kanata|log|vcd)(\.gz)?$/i.test(file.name)) {
+    if (!direct && !/\.(kanata|log)(\.gz)?$/i.test(file.name)) {
       throw new Error('Choose a VTR, FST, Kanata, LOG, or VCD recording.');
     }
     cancelImport.hidden = direct;
@@ -208,6 +208,11 @@ window.volnaWorkspace = json => {
       }
     } catch (cause) { failure = `Workspace storage failed: ${cause.message}`; }
     viewer.workspace_message(JSON.stringify({ type: 'saved', ticket: message.ticket, error: failure }));
+  } else if (message.type === 'closeTrace' && message.traceUri === currentTraceUri) {
+    pendingLocal = null;
+    currentTraceUri = null;
+    status.hidden = true;
+    delete document.body.dataset.localTraceOpened;
   } else if (message.type === 'openError' && pendingLocal) {
     showError(`Could not open ${pendingLocal}: ${message.text}`);
     pendingLocal = null;

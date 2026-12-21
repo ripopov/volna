@@ -95,7 +95,7 @@ fn damaged_or_unsupported_recordings_report_the_detected_format() {
         (b"Kanata\t0004", "Kanata 0004"),
         (b"  \n$comment hello $end \n $timescale 1ns $end", "VCD"),
         (b"\xd9\xd9\xf7\x9f", "FTR"),
-        (b"not a recording", "expected VTR or FST"),
+        (b"not a recording", "expected VTR, FST or VCD"),
         (b"", "empty"),
     ] {
         let error = image(bytes).open().err().unwrap();
@@ -197,4 +197,186 @@ fn damaged_frame_or_wrapper_releases_memory_before_reopening() {
         .open_with(Some(&budget), |_, _| Ok(()))
         .unwrap();
     drop(assert_value_fixture(session.as_ref()));
+}
+
+#[test]
+fn vcd_selections_survive_source_removal_and_share_alias_storage() {
+    use volna_trace::data::{SignalShape, WaveValue};
+    let waves = include_bytes!("../../vtr/vtr-convert/tests/fixtures/waves.vcd");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("renamed.fst");
+    let compressed = [gzip(&waves[..27]), gzip(&waves[27..])].concat();
+    let budget = MemoryBudget::new(1 << 20);
+    for bytes in [waves.as_slice(), &compressed] {
+        std::fs::write(&path, bytes).unwrap();
+        for spec in [OpenSpec::Path(path.clone()), image(bytes)] {
+            let session = spec.open_with(Some(&budget), |_, _| Ok(())).unwrap();
+            if path.exists() {
+                std::fs::remove_file(&path).unwrap();
+            }
+            assert_eq!(session.format(), Some("VCD"));
+            assert_eq!(session.info().timescale, -8);
+            assert_eq!(session.info().time_range, (0, 10));
+            assert_eq!(session.info().signal_count, 4);
+            let used = budget.used();
+            assert_eq!(used, session.resident_bytes());
+            let id = |name: &str| {
+                session
+                    .hierarchy()
+                    .vars()
+                    .find(|v| v.name == name)
+                    .unwrap()
+                    .signal
+            };
+            let clk = session.load_signal(id("clk")).unwrap();
+            let alias = session.load_signal(id("alias")).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&clk, &alias));
+            assert_eq!(clk.value(clk.index_at(6)), WaveValue::Bits("1".into()));
+            let event = session.load_signal(id("pulse")).unwrap();
+            assert_eq!(event.shape(), SignalShape::Event);
+            assert_eq!(
+                (0..event.len()).map(|i| event.time(i)).collect::<Vec<_>>(),
+                [5, 5, 7]
+            );
+            let real = session.load_signal(id("temperature")).unwrap();
+            assert_eq!(real.value(real.index_at(5)), WaveValue::Real(-2.5));
+            for _ in 0..2 {
+                let bus = session.load_signal(id("bus [3:0]")).unwrap();
+                assert_eq!(bus.value(bus.index_at(0)), WaveValue::Bits("10xz".into()));
+                assert_eq!(bus.value(bus.index_at(7)), WaveValue::Bits("z001".into()));
+                assert_eq!(budget.used(), used);
+            }
+        }
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[test]
+fn vcd_dump_blocks_and_equal_time_changes_keep_file_order_across_buffers() {
+    use volna_trace::data::WaveValue;
+    let wide = "1".repeat(70001);
+    let source = format!(
+        "  $comment {} $end
+        $timescale 100ps $end
+        $var wire 70001 unusual-identifier bus $end
+        $var string 0 ! state $end
+        $enddefinitions $end
+        $dumpvars bx unusual-identifier sreset ! $end
+        #1 $dumpall b{wide} unusual-identifier $end
+        #2 $dumpoff bx unusual-identifier $end
+        #4 $dumpon bZ01 unusual-identifier srun ! $end
+        #4 b10 unusual-identifier #50",
+        "a ".repeat(20000)
+    );
+    let session = image(source.as_bytes()).open().unwrap();
+    assert_eq!(session.info().timescale, -10);
+    assert_eq!(session.info().time_range, (0, 50));
+    let bus = session
+        .load_signal(session.hierarchy().var(0).signal)
+        .unwrap();
+    assert_eq!(bus.value(Some(0)), WaveValue::Bits("x".repeat(70001)));
+    assert_eq!(bus.value(Some(1)), WaveValue::Bits(wide));
+    assert_eq!(
+        bus.value(bus.index_at(3)),
+        WaveValue::Bits("x".repeat(70001))
+    );
+    assert_eq!(
+        bus.value(Some(3)),
+        WaveValue::Bits("z".repeat(69999) + "01")
+    );
+    assert_eq!(
+        bus.value(bus.index_at(4)),
+        WaveValue::Bits("0".repeat(69999) + "10")
+    );
+    let text = session
+        .load_signal(session.hierarchy().var(1).signal)
+        .unwrap();
+    assert_eq!(
+        text.value(text.index_at(4)),
+        WaveValue::Bytes(b"run".to_vec())
+    );
+}
+
+#[test]
+fn broken_vcd_commands_do_not_publish_partial_histories() {
+    let budget = MemoryBudget::new(1 << 20);
+    for body in [
+        "#5 #4",
+        "0?",
+        "b101 !",
+        "bq !",
+        "r1 !",
+        "$dumpvars 1!",
+        "$end",
+        "$dumpon $dumpoff $end $end",
+        "b0",
+        "#18446744073709551616",
+    ] {
+        let source = format!("$var wire 1 ! clk $end $enddefinitions $end 0! {body}");
+        let err = image(source.as_bytes())
+            .open_with(Some(&budget), |_, _| Ok(()))
+            .err()
+            .expect(body);
+        assert!(err.to_string().contains("VCD"), "{err}");
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[test]
+fn cancelling_or_limiting_a_vcd_scan_releases_partial_results() {
+    let source = include_bytes!("fixtures/source/picorv32.vcd");
+    let budget = MemoryBudget::new(4 << 20);
+    let error = image(source)
+        .open_with(Some(&budget), |n, _| {
+            anyhow::ensure!(n < 200_000, "cancelled");
+            Ok(())
+        })
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    assert_eq!(budget.used(), 0);
+    budget.set_object_limit(512);
+    let error = image(source)
+        .open_with(Some(&budget), |_, _| Ok(()))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("object size limit"), "{error}");
+    assert_eq!(budget.used(), 0);
+    let session = image(source).open().unwrap();
+    let signals: Vec<_> = session.hierarchy().vars().map(|v| v.signal).collect();
+    assert!(signals.len() > 400);
+    for _ in 0..2 {
+        assert!(
+            session
+                .load_signals(&signals)
+                .iter()
+                .all(|(_, h)| h.is_ok())
+        );
+    }
+}
+
+#[test]
+fn delayed_signals_and_dump_gaps_show_unknowns_without_fabricating_initial_edges() {
+    use volna_trace::data::WaveValue;
+    let session = image(
+        b"$var wire 5 # bus $end $var wire 1 ! unused $end $enddefinitions $end
+        #3 b1 # #5 b10x1 # $dumpoff $end #8 $dumpon b0 # $end",
+    )
+    .open()
+    .unwrap();
+    let bus = session
+        .load_signal(session.hierarchy().var(0).signal)
+        .unwrap();
+    assert_eq!(bus.time(0), 3);
+    for (time, bits) in [(0, "xxxxx"), (4, "00001"), (6, "xxxxx"), (8, "00000")] {
+        assert_eq!(bus.value(bus.index_at(time)), WaveValue::Bits(bits.into()));
+    }
+    let unused = session
+        .load_signal(session.hierarchy().var(1).signal)
+        .unwrap();
+    assert!(unused.is_empty());
+    assert_eq!(
+        unused.value(unused.index_at(8)),
+        WaveValue::Bits("x".into())
+    );
 }

@@ -139,8 +139,11 @@ impl App {
                 if !self.begin_unsaved() {
                     return;
                 }
-                let trace_uri = self.workspace.trace_uri.take();
-                self.workspace.opening_uri = None;
+                let trace_uri = self
+                    .workspace
+                    .trace_uri
+                    .take()
+                    .or(self.workspace.opening_uri.take());
                 self.workspace.loading = false;
                 self.close_now();
                 if let Some(trace_uri) = trace_uri {

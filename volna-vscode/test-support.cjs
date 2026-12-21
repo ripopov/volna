@@ -25,6 +25,13 @@ const traces = [
     viewport: [5, 20],
   },
   {
+    name: "waves.vcd.gz",
+    source: "vtr/vtr-convert/tests/fixtures/waves.vcd",
+    gzip: true,
+    theme: "Default Dark Modern",
+    viewport: [0, 10],
+  },
+  {
     name: "pipeline.kanata",
     source: "vtr/vtr-convert/tests/fixtures/pipeline.kanata",
     theme: "Default Light Modern",

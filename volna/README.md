@@ -1,5 +1,5 @@
-Volna is a GPUI-based viewer for VTR and FST recordings, with synchronized waveform, pipeline, table, and record-detail panels,
-derived signals, markers, and saved workspaces. The desktop app opens plain and gzip-compressed FST directly and imports Kanata recordings.
+Volna is a GPUI-based viewer for VTR, FST and VCD recordings, with synchronized waveform, pipeline, table, and record-detail panels,
+derived signals, markers, and saved workspaces. The desktop app opens plain and gzip-compressed FST and VCD directly and imports Kanata recordings.
 Run `cargo run --locked -p volna -- volna/examples/picorv32.vtr` from the repository root with the pinned toolchain.
 
 In a waveform panel, right-click a clock ruler and check **Use as grid** to align

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::MultiGzDecoder;
 
-use super::{MemoryBudget, Session, fst};
+use super::{MemoryBudget, Session, fst, vcd};
 use crate::remote::memory::Reservation;
 
 pub(super) trait Input: BufRead + Seek + Send {}
@@ -65,7 +65,14 @@ fn open(
     // External gzip may contain an FST gzip wrapper. Never recursively
     // decompress arbitrary nested streams.
     if input.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
-        (input, storage) = expand(input, storage, None, progress)?;
+        let mut decoder = gzip(input);
+        let prefix = decoder
+            .fill_buf()
+            .context("invalid or truncated gzip recording")?;
+        if !matches!(prefix.first(), Some(0 | 254)) {
+            return text(name, &mut decoder, &budget, progress);
+        }
+        (input, storage) = expand(decoder, storage, None, progress)?;
     }
     if input.fill_buf()?.first() == Some(&254) {
         let length = input.seek(SeekFrom::End(0))?;
@@ -80,7 +87,7 @@ fn open(
             "invalid FST wrapper length"
         );
         let expected = u64::from_be_bytes(header[9..].try_into()?);
-        (input, storage) = expand(input, storage, Some(expected), progress)?;
+        (input, storage) = expand(gzip(input), storage, Some(expected), progress)?;
         ensure!(
             input.fill_buf()?.first() == Some(&0),
             "invalid wrapped FST header"
@@ -89,22 +96,19 @@ fn open(
     if input.fill_buf()?.first() == Some(&0) {
         return fst::open(name, input, storage, progress);
     }
-    unsupported(input.fill_buf()?)
+    text(name, &mut *input, &budget, progress)
+}
+
+fn gzip(input: Box<dyn Input>) -> impl BufRead {
+    std::io::BufReader::new(MultiGzDecoder::new(input))
 }
 
 fn expand(
-    input: Box<dyn Input>,
+    mut decoder: impl Read,
     storage: Reservation,
     expected: Option<u64>,
     progress: &mut Progress<'_>,
 ) -> Result<(Box<dyn Input>, Reservation)> {
-    let mut decoder = std::io::BufReader::new(MultiGzDecoder::new(input));
-    let prefix = decoder
-        .fill_buf()
-        .context("invalid or truncated gzip recording")?;
-    if !matches!(prefix.first(), Some(0 | 254)) {
-        return unsupported(prefix);
-    }
     let budget = storage.budget();
     let mut expanded = budget.reserve(0)?;
     let mut bytes = Vec::new();
@@ -144,7 +148,13 @@ fn expand(
     Ok((Box::new(Cursor::new(bytes)), expanded))
 }
 
-fn unsupported<T>(prefix: &[u8]) -> Result<T> {
+fn text(
+    name: String,
+    input: &mut dyn BufRead,
+    budget: &MemoryBudget,
+    progress: &mut Progress<'_>,
+) -> Result<Arc<dyn Session>> {
+    let prefix = input.fill_buf()?;
     let prefix = &prefix[..prefix.len().min(8192)];
     ensure!(!prefix.is_empty(), "empty recording");
     if prefix.starts_with(&[0xd9, 0xd9, 0xf7, 0x9f]) {
@@ -153,30 +163,18 @@ fn unsupported<T>(prefix: &[u8]) -> Result<T> {
     let mut words = prefix
         .split(u8::is_ascii_whitespace)
         .filter(|s| !s.is_empty());
-    while let Some(word) = words.next() {
-        match word {
-            b"Kanata" => {
-                let version = words.next().context("truncated Kanata header")?;
-                ensure!(
-                    version == b"0004",
-                    "unsupported Kanata version {}",
-                    String::from_utf8_lossy(version)
-                );
-                bail!(super::KanataImportRequired);
-            }
-            b"$comment" => ensure!(
-                words.any(|s| s == b"$end"),
-                "incomplete VCD comment in header"
-            ),
-            b"$date" | b"$version" | b"$timescale" | b"$scope" | b"$var" | b"$enddefinitions" => {
-                ensure!(
-                    words.any(|s| s == b"$end"),
-                    "incomplete VCD declaration in header"
-                );
-                bail!("unsupported VCD recording");
-            }
-            _ => break,
+    match words.next() {
+        Some(b"Kanata") => {
+            let version = words.next().context("truncated Kanata header")?;
+            ensure!(
+                version == b"0004",
+                "unsupported Kanata version {}",
+                String::from_utf8_lossy(version)
+            );
+            bail!(super::KanataImportRequired);
         }
+        None => vcd::open(name, input, budget, progress),
+        Some(word) if word.starts_with(b"$") => vcd::open(name, input, budget, progress),
+        _ => bail!("unrecognized recording: expected VTR, FST or VCD"),
     }
-    bail!("unrecognized recording: expected VTR or FST")
 }

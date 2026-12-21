@@ -466,8 +466,8 @@ fn native_import_status_and_errors_remain_usable_across_themes_and_zoom(cx: &mut
                     ws.app
                         .open_path("recording with a long original source name.kanata".into());
                     let request = ws.app.take_requests().remove(0);
-                    let work = ws.native_imports.prepare(request);
-                    ws.native_imports.set_progress(
+                    let work = ws.imports.prepare(request);
+                    ws.imports.set_progress(
                         TraceId::A,
                         vtr_progress::Snapshot {
                             phase: vtr_progress::Phase::Writing,
@@ -499,7 +499,7 @@ fn native_import_status_and_errors_remain_usable_across_themes_and_zoom(cx: &mut
                 assert!((fill.size.width / bar.size.width - 0.42).abs() < 0.01);
                 assert!(loading.contains(&bar.center()));
                 ws.update(&mut vcx, |ws, cx| {
-                    ws.native_imports.set_progress(
+                    ws.imports.set_progress(
                         TraceId::A,
                         vtr_progress::Snapshot {
                             phase: vtr_progress::Phase::Writing,
@@ -524,7 +524,7 @@ fn native_import_status_and_errors_remain_usable_across_themes_and_zoom(cx: &mut
                         generation,
                         result: Err(error),
                     };
-                    ws.native_imports.finish(&result);
+                    ws.imports.finish(&result);
                     ws.app.deliver(result);
                     ws.after(None, cx);
                 });
@@ -638,8 +638,8 @@ fn conversion_cancel_preserves_other_recordings(cx: &mut TestAppContext) {
                     LoadRequest::Open { trace, .. } => *trace,
                     _ => unreachable!(),
                 };
-                let work = ws.native_imports.prepare(request);
-                ws.native_imports.set_progress(
+                let work = ws.imports.prepare(request);
+                ws.imports.set_progress(
                     trace,
                     vtr_progress::Snapshot {
                         phase: vtr_progress::Phase::Finalizing,
@@ -660,7 +660,7 @@ fn conversion_cancel_preserves_other_recordings(cx: &mut TestAppContext) {
             });
             vcx.run_until_parked();
             ws.update(&mut vcx, |ws, _| {
-                assert!(!ws.native_imports.converting(trace));
+                assert!(!ws.imports.converting(trace));
                 assert_eq!(ws.app.doc.is_loaded(), secondary);
                 assert_eq!(ws.app.doc.traces().len(), usize::from(secondary));
             });

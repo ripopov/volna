@@ -12,11 +12,11 @@ pub mod desktop;
 mod dock;
 mod dock_tabs;
 mod frame_stats;
+mod import_view;
+mod imports;
 mod islands;
 #[cfg(not(target_family = "wasm"))]
 mod native_import;
-#[cfg(not(target_family = "wasm"))]
-mod native_import_view;
 #[cfg(not(target_family = "wasm"))]
 mod native_windows;
 #[cfg(not(target_family = "wasm"))]

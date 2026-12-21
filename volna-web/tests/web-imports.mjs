@@ -141,16 +141,19 @@ try {
   );
   assert.deepEqual(converterRequests, [], 'VTR must open without requesting the converter');
 
-  const fst = await readFile(new URL('pipeline.fst', fixtures));
-  for (const [name, bytes] of [['pipeline.fst', fst], ['pipeline.fst.gz', gzipSync(fst)]]) {
-    await open(name, bytes);
-    const saved = await save();
-    assert.equal(saved.traces[0].name, name);
-    assert.ok(saved.traces[0].path.endsWith(name));
-    assert.deepEqual(converterRequests, [], 'FST opens without requesting the converter');
+  for (const fixture of ['pipeline.fst', 'waves.vcd']) {
+    const buffer = await readFile(new URL(fixture, fixtures));
+    for (const [name, bytes] of [[fixture, buffer], [`${fixture}.gz`, gzipSync(buffer)]]) {
+      await open(name, bytes);
+      const saved = await save();
+      assert.equal(saved.traces[0].name, name);
+      assert.ok(saved.traces[0].path.endsWith(name));
+      assert.deepEqual(converterRequests, [], `${name} opens without requesting the converter`);
+    }
   }
 
-  for (const fixture of ['pipeline.kanata', 'waves.vcd']) {
+  {
+    const fixture = 'pipeline.kanata';
     const buffer = await readFile(new URL(fixture, fixtures));
     await open(fixture, buffer);
     const image = await page.evaluate(() => window.convertedImages.at(-1));

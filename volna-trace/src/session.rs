@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 mod foreign;
 mod fst;
+mod history;
+mod vcd;
 
 use crate::data::{Hierarchy, SignalHistory, SignalRef, TraceInfo};
 
