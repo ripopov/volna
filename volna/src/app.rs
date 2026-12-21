@@ -1823,7 +1823,7 @@ impl Workspace {
                             .px_4()
                             .whitespace_normal()
                             .text_center()
-                            .child(SharedString::from(self.loading_message(&name))),
+                            .child(SharedString::from(Self::loading_message(&name))),
                     )
                     .children(progress)
                     .into_any_element()
@@ -1866,7 +1866,7 @@ impl Workspace {
         dock
     }
 
-    fn loading_message(&self, name: &str) -> String {
+    fn loading_message(name: &str) -> String {
         format!("Loading {name}…")
     }
 

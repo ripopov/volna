@@ -479,7 +479,7 @@ fn native_import_status_and_errors_remain_usable_across_themes_and_zoom(cx: &mut
                         },
                     );
                     assert_eq!(
-                        ws.loading_message("recording.kanata"),
+                        Workspace::loading_message("recording.kanata"),
                         "Loading recording.kanata…"
                     );
                     ws.after(None, cx);
