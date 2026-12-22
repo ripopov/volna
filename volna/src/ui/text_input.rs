@@ -1,4 +1,4 @@
-//! A minimal single-line text field (filter box, group name editor).
+//! Inline editing for trace, marker and wave names.
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -7,7 +7,6 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, actions, div, px,
 };
 
-use super::icon::{Icon, IconName};
 use crate::theme::{ThemePx, theme};
 
 actions!(text_input, [UndoText, RedoText]);
@@ -41,7 +40,6 @@ pub struct TextInput {
     text: String,
     placeholder: SharedString,
     focus_handle: FocusHandle,
-    plain: bool,
     all_selected: bool,
     accent: Option<Hsla>,
     undo: Vec<String>,
@@ -63,7 +61,6 @@ impl TextInput {
             text: String::new(),
             placeholder: placeholder.into(),
             focus_handle: cx.focus_handle(),
-            plain: false,
             all_selected: false,
             accent: None,
             undo: Vec::new(),
@@ -77,11 +74,6 @@ impl TextInput {
             self.all_selected = true;
             cx.notify();
         }
-    }
-
-    pub fn plain(mut self) -> Self {
-        self.plain = true;
-        self
     }
 
     pub fn accent(mut self, color: Hsla) -> Self {
@@ -112,13 +104,6 @@ impl TextInput {
             self.last_edit = None;
             cx.notify();
         }
-    }
-
-    pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
-        if text.is_empty() || text.chars().any(char::is_control) {
-            return;
-        }
-        self.edit(EditKind::Type, |t| t.push_str(text), cx);
     }
 
     fn edit(&mut self, kind: EditKind, f: impl FnOnce(&mut String), cx: &mut Context<Self>) {
@@ -190,13 +175,7 @@ impl TextInput {
                     cx,
                 );
             }
-            "escape" => {
-                if self.text.is_empty() || self.plain {
-                    cx.emit(TextInputEvent::Cancel);
-                } else {
-                    self.clear(cx);
-                }
-            }
+            "escape" => cx.emit(TextInputEvent::Cancel),
             "enter" => cx.emit(TextInputEvent::Submit),
             _ => {
                 if ks.modifiers.platform || ks.modifiers.control {
@@ -251,8 +230,7 @@ impl Render for TextInput {
             .flex()
             .items_center()
             .gap_2()
-            .when(self.plain, gpui_kit::Styled::size_full)
-            .when(!self.plain, |el| el.h(t.px(28.0)))
+            .size_full()
             .px_2()
             .bg(t.input.bg)
             .map(|el| match self.accent {
@@ -272,13 +250,6 @@ impl Render for TextInput {
             .text_size(px(t.ui_size))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_click(cx.listener(|this, _, window, cx| window.focus(&this.focus_handle, cx)))
-            .when(!self.plain, |el| {
-                el.child(
-                    Icon::new(IconName::Search)
-                        .size(t.px(14.0))
-                        .color(colors.icon_muted),
-                )
-            })
             .child(
                 div()
                     .flex_1()
@@ -302,24 +273,5 @@ impl Render for TextInput {
                         el.child(div().w(px(1.0)).h(t.px(14.0)).bg(colors.text))
                     }),
             )
-            .when(!empty && !self.plain, |el| {
-                el.child(
-                    div()
-                        .id("clear")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(t.px(16.0))
-                        .rounded_sm()
-                        .cursor(CursorStyle::PointingHand)
-                        .hover(move |s| s.bg(colors.bg).border_1().border_color(hover_border))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.clear(cx);
-                            window.focus(&this.focus_handle, cx);
-                        }))
-                        .child(Icon::new(IconName::X).size(t.px(12.0)).color(colors.icon)),
-                )
-            })
     }
 }

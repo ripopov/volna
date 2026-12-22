@@ -304,7 +304,7 @@ pub struct Workspace {
     pub(crate) waves_focus: FocusHandle,
     pub(crate) scopes_focus: FocusHandle,
     pub(crate) variables_focus: FocusHandle,
-    pub(crate) filter: Entity<TextInput>,
+    pub(crate) filter: Entity<gpui_kit::component::input::InputState>,
     pub(crate) scopes_scroll: UniformListScrollHandle,
     pub(crate) variables_scroll: UniformListScrollHandle,
     main_menu: main_menu::MainMenu,
@@ -675,16 +675,7 @@ impl Workspace {
         .detach();
         #[cfg(not(target_family = "wasm"))]
         cx.on_release(|ws, cx| ws.windows.close(cx)).detach();
-        let filter = cx.new(|cx| TextInput::new("Filter members", cx));
-        cx.subscribe(&filter, |this, filter, event, cx| match event {
-            TextInputEvent::Changed => {
-                let text = filter.read(cx).text().to_owned();
-                this.dispatch(Command::SetFilter(text), None, cx);
-            }
-            TextInputEvent::Submit => this.dispatch(Command::AddSelectedOrAllVars, None, cx),
-            TextInputEvent::Cancel => {}
-        })
-        .detach();
+        let filter = Self::new_member_filter(window, cx);
         #[cfg(not(target_family = "wasm"))]
         cx.observe_window_activation(window, |ws, window, cx| {
             if window.is_window_active()
@@ -803,16 +794,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let before = self.app.panels.focused_id();
-        let show_panel = matches!(
-            command,
+        let show_panel = match &command {
+            Command::VariablesKey(volna_core::sidebar::Key::Enter, _) => {
+                !self.app.variables.selected.is_empty()
+            }
             Command::ActivateMembers(_)
-                | Command::AddToWaves(_)
-                | Command::AddSelectedOrAllVars
-                | Command::AddAllVars
-                | Command::VariablesKey(volna_core::sidebar::Key::Enter, _)
-                | Command::Panels(volna_core::panels::PanelsCommand::Focus(_))
-                | Command::Settings(SettingsCommand::Open)
-        );
+            | Command::AddToWaves(_)
+            | Command::AddAllVars
+            | Command::Panels(volna_core::panels::PanelsCommand::Focus(_))
+            | Command::Settings(SettingsCommand::Open) => true,
+            _ => false,
+        };
         if !self.app.handle_if_current(generation, command) {
             return;
         }
@@ -980,7 +972,6 @@ impl Workspace {
         }
         self.sync_wave_menu(window.as_deref_mut(), cx);
         self.sync_rename(window, cx);
-        self.sync_filter(cx);
         self.sync_menus(cx);
         self.sync_tooltip_timer(cx);
         self.run_requests(cx);
@@ -1200,7 +1191,7 @@ impl Workspace {
             | volna_core::app::EditTarget::Slice { .. } => None,
         };
         let input = cx.new(|cx| {
-            let input = TextInput::new(edit.label.clone(), cx).plain();
+            let input = TextInput::new(edit.label.clone(), cx);
             let mut input = match accent {
                 Some(accent) => input.accent(accent),
                 None => input,
@@ -1251,13 +1242,6 @@ impl Workspace {
         if let Some(h) = &self.rename {
             let command = Command::CommitText(h.target, Some(h.input.read(cx).text().to_owned()));
             self.dispatch(command, Some(window), cx);
-        }
-    }
-
-    fn sync_filter(&mut self, cx: &mut Context<Self>) {
-        let text = self.app.variables.filter.clone();
-        if self.filter.read(cx).text() != text {
-            self.filter.update(cx, |f, cx| f.set_text(text, cx));
         }
     }
 

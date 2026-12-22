@@ -90,17 +90,34 @@ pub struct MemberKeyOutcome {
     pub focus_filter: bool,
 }
 
-fn contains_folded(name: &str, lower: &str) -> bool {
+/// Byte range to highlight in the original name for a lowercased query.
+#[must_use]
+pub fn member_match(name: &str, lower: &str) -> Option<std::ops::Range<usize>> {
     if lower.is_empty() {
-        return true;
+        return None;
     }
-    if name.is_ascii() && lower.is_ascii() {
-        return name
+    if name.is_ascii() {
+        let start = name
             .as_bytes()
             .windows(lower.len())
-            .any(|w| w.eq_ignore_ascii_case(lower.as_bytes()));
+            .position(|w| w.eq_ignore_ascii_case(lower.as_bytes()))?;
+        return Some(start..start + lower.len());
     }
-    name.to_lowercase().contains(lower)
+    let start = name.to_lowercase().find(lower)?;
+    let end = start + lower.len();
+    // A lowercase character can span a different number of bytes than the original.
+    let mut offset = 0;
+    let mut first = None;
+    for (index, ch) in name.char_indices() {
+        offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if offset > start {
+            first.get_or_insert(index);
+        }
+        if offset >= end {
+            return Some(first?..index + ch.len_utf8());
+        }
+    }
+    None
 }
 
 impl MemberListModel {
@@ -125,7 +142,7 @@ impl MemberListModel {
         self.anchor = None;
         self.truncated = false;
         let filter = self.filter.to_lowercase();
-        let matches = |name: &str| contains_folded(name, &filter);
+        let matches = |name: &str| filter.is_empty() || member_match(name, &filter).is_some();
         match self.scope.filter(|_| !self.search_everywhere) {
             Some(scope) => {
                 let Some(h) = traces.session(scope.trace).map(|s| s.hierarchy()) else {
@@ -188,7 +205,7 @@ impl MemberListModel {
 
     #[must_use]
     pub fn show_scope(&self) -> bool {
-        (self.scope.is_none() || self.search_everywhere) && self.is_searching()
+        self.whole_trace() && self.is_searching()
     }
 
     #[must_use]
@@ -203,12 +220,28 @@ impl MemberListModel {
     }
 
     #[must_use]
-    pub fn selected_or_all(&self) -> Vec<Traced<Member>> {
-        if self.selected.is_empty() {
-            self.rows.clone()
-        } else {
-            self.selected.iter().map(|&i| self.rows[i]).collect()
+    pub fn whole_trace(&self) -> bool {
+        self.scope.is_none() || self.search_everywhere
+    }
+
+    #[must_use]
+    pub fn count_label(&self, traces: &TraceSet) -> String {
+        let count = self.rows.len();
+        if self.whole_trace() {
+            return match count {
+                _ if self.filter.is_empty() => String::new(),
+                _ if self.truncated => format!("{count}+ matches"),
+                1 => "1 match".into(),
+                _ => format!("{count} matches"),
+            };
         }
+        if self.is_searching()
+            && let Some((h, id)) = self.scope_of(traces)
+        {
+            let scope = h.scope(id);
+            return format!("{count} of {}", scope.vars.len() + scope.generators.len());
+        }
+        count.to_string()
     }
 
     fn scope_of<'a>(&self, traces: &'a TraceSet) -> Option<(&'a Hierarchy, ScopeId)> {
@@ -217,22 +250,9 @@ impl MemberListModel {
     }
 
     #[must_use]
-    pub fn title(&self, _traces: &TraceSet) -> &'static str {
-        if self.search_everywhere || self.show_scope() {
-            return "Results";
-        }
-        "Members"
-    }
-
-    #[must_use]
     pub fn breadcrumb(&self, traces: &TraceSet) -> String {
-        if self.search_everywhere || self.show_scope() {
-            let whole = if traces.is_combined() {
-                "All traces"
-            } else {
-                "Whole trace"
-            };
-            return format!("{whole} · {}", self.filter);
+        if self.whole_trace() {
+            return "All scopes".into();
         }
         let Some((h, id)) = self.scope_of(traces) else {
             return String::new();
@@ -264,34 +284,36 @@ impl MemberListModel {
     pub fn placeholder(&self, traces: &TraceSet) -> Option<&'static str> {
         if traces.first_loaded().is_none() {
             Some("Open a trace to browse variables")
-        } else if (self.scope.is_none() || self.search_everywhere) && !self.is_searching() {
-            Some("Select a scope, or type to search all members")
-        } else if self.rows.is_empty() {
-            if self.is_searching() {
-                Some("No members match")
-            } else if let Some((h, id)) = self.scope_of(traces) {
-                let scope = h.scope(id);
-                Some(if scope.children.is_empty() {
-                    "No members in this scope"
-                } else {
-                    "No members here; expand the scope for its children"
-                })
-            } else {
-                None
-            }
-        } else {
+        } else if !self.rows.is_empty() {
             None
+        } else if self.whole_trace() && !self.is_searching() {
+            Some("Type a member name to search all scopes")
+        } else if !self.whole_trace()
+            && let Some(scope) = self.scope_of(traces).map(|(h, id)| h.scope(id))
+            && scope.vars.is_empty()
+            && scope.generators.is_empty()
+        {
+            Some(if scope.children.is_empty() {
+                "No members in this scope"
+            } else {
+                "No members here. Expand the scope to browse its children."
+            })
+        } else {
+            Some("No matching members")
         }
     }
 
     pub fn key(&mut self, key: &Key, modifiers: Modifiers) -> MemberKeyOutcome {
         let mut out = MemberKeyOutcome::default();
         match key {
-            Key::Enter => {
-                let vars = self.selected_or_all();
-                if !vars.is_empty() {
-                    out.activate = Some(vars);
-                }
+            Key::Enter if !self.selected.is_empty() => {
+                out.activate = Some(self.selected.iter().map(|&i| self.rows[i]).collect());
+            }
+            Key::Up if self.anchor == Some(0) && !modifiers.shift => {
+                self.selected.clear();
+                self.anchor = None;
+                out.focus_filter = true;
+                out.changed = true;
             }
             Key::Down | Key::Up => {
                 if self.rows.is_empty() {
@@ -318,6 +340,8 @@ impl MemberListModel {
             Key::Escape => {
                 out.changed = !self.selected.is_empty();
                 self.selected.clear();
+                self.anchor = None;
+                out.focus_filter = true;
             }
             Key::Char(text) if !text.is_empty() && !modifiers.platform && !modifiers.control => {
                 out.focus_filter = true;
@@ -342,24 +366,18 @@ pub fn shape_icon(shape: SignalShape) -> IconName {
 
 #[cfg(test)]
 mod tests {
-    use super::contains_folded;
+    use super::member_match;
 
     #[test]
-    fn folded_match_agrees_with_lowercasing() {
-        for (name, filter) in [
-            ("CPU_Core0", "core"),
-            ("cpu", "cpux"),
-            ("x", ""),
-            ("Straße", "ße"),
-            ("\u{212A}elvin", "kel"),
-            ("ab", "abc"),
+    fn mixed_case_queries_highlight_the_original_member_spelling() {
+        for (name, filter, expected) in [
+            ("CPU_Core0", "core", "Core"),
+            ("Straße", "ße", "ße"),
+            ("\u{212A}elvin", "kel", "\u{212A}el"),
+            ("\u{212A}elvin", "elv", "elv"),
         ] {
-            let lower = filter.to_lowercase();
-            assert_eq!(
-                contains_folded(name, &lower),
-                name.to_lowercase().contains(&lower),
-                "{name} / {filter}"
-            );
+            let highlight = member_match(name, filter).unwrap();
+            assert_eq!(&name[highlight], expected);
         }
     }
 }

@@ -481,7 +481,7 @@ impl Workspace {
         self.status_menu = None;
         let initial = chip.name.clone();
         let input = cx.new(|cx| {
-            let mut input = TextInput::new(format!("Name of trace {trace}"), cx).plain();
+            let mut input = TextInput::new(format!("Name of trace {trace}"), cx);
             input.set_text(chip.name.clone(), cx);
             input.select_all(cx);
             input

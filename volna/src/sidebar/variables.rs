@@ -1,16 +1,16 @@
 //! The variable list panel: GPUI rows over `MemberListModel`, with the filter text box.
 
+use gpui_kit::component::Disableable;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable, Selectable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, CursorStyle, Focusable, IntoElement, KeyDownEvent, SharedString, Window, div, px,
-    uniform_list,
+    Context, CursorStyle, EntityInputHandler, Focusable, IntoElement, KeyDownEvent, SharedString,
+    Window, div, px, uniform_list,
 };
 use volna_core::app::Command;
 use volna_core::sidebar::Key;
 use volna_core::sidebar::icons::{direction_icon, member_icon};
-use volna_core::sidebar::members::{describe, member_detail};
+use volna_core::sidebar::members::{describe, member_detail, member_match};
 use volna_core::trace::Traced;
 use volna_trace::data::Member;
 
@@ -37,21 +37,7 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        if self
-            .filter
-            .read(cx)
-            .focus_handle(cx)
-            .contains_focused(window, cx)
-        {
-            if ev.keystroke.key == "down" {
-                window.focus(&self.variables_focus, cx);
-                self.dispatch(
-                    Command::VariablesKey(Key::Down, to_modifiers(ev.keystroke.modifiers)),
-                    Some(window),
-                    cx,
-                );
-                cx.stop_propagation();
-            }
+        if !self.variables_focus.is_focused(window) {
             return;
         }
         let ks = &ev.keystroke;
@@ -86,8 +72,9 @@ impl Workspace {
                 {
                     let handle = self.filter.read(cx).focus_handle(cx);
                     window.focus(&handle, cx);
-                    let c = c.to_owned();
-                    self.filter.update(cx, |f, cx| f.insert(&c, cx));
+                    self.filter.update(cx, |input, cx| {
+                        input.replace_text_in_range(None, c, window, cx);
+                    });
                     cx.stop_propagation();
                 }
                 return;
@@ -117,15 +104,14 @@ impl Workspace {
         };
         let vars = &self.app.variables;
         let count = vars.rows.len();
+        let filter = vars.filter.to_lowercase();
         let show_scope = vars.show_scope();
         let traces = self.app.doc.traces();
         let show_direction = vars.show_direction(traces);
         let placeholder = vars.placeholder(traces);
-        let breadcrumb = vars.breadcrumb(traces);
         let letters = traces.is_combined() && show_scope;
-        let everywhere = vars.search_everywhere;
         let truncated = vars.truncated;
-        let header = panel_header(vars.title(traces), cx).child(
+        let header = panel_header("Members", cx).child(
             div()
                 .flex()
                 .items_center()
@@ -135,12 +121,13 @@ impl Workspace {
                         .font_family(t.mono_font)
                         .text_size(px(t.ui_size_small))
                         .text_color(colors.text_placeholder)
-                        .child(SharedString::from(count.to_string())),
+                        .child(SharedString::from(vars.count_label(traces))),
                 )
                 .child(
                     icon_button("add-all", IconName::Plus, t.panel, t.hover, cx)
                         .disabled(vars.rows.is_empty())
-                        .tooltip("Add all listed members (⏎)")
+                        .accessibility_label("Add all listed members to waves")
+                        .tooltip("Add all listed members to waves")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.dispatch(Command::AddAllVars, Some(window), cx);
                         })),
@@ -163,10 +150,25 @@ impl Workspace {
                         let colors = t.row(selected, false);
                         let hover = t.hover;
                         let dims: SharedString = member_detail(h, member).into();
-                        let name: SharedString = if show_scope {
-                            h.member_path(member).into()
-                        } else {
-                            h.member_name(member).to_owned().into()
+                        let name = h.member_name(member);
+                        let path = show_scope.then(|| h.member_path(member));
+                        let prefix = path.as_deref().and_then(|path| path.strip_suffix(name));
+                        let label = gpui_kit::StyledText::new(SharedString::from(name.to_owned()))
+                            .with_highlights(member_match(name, &filter).map(|range| {
+                                (
+                                    range,
+                                    gpui_kit::HighlightStyle {
+                                        color: Some(colors.icon_accent),
+                                        background_color: Some(colors.icon_accent.alpha(0.14)),
+                                        ..Default::default()
+                                    },
+                                )
+                            }));
+                        let icon = member_icon(h, member);
+                        let tint = match icon {
+                            IconName::Activity => t.wave_signal,
+                            IconName::Binary => colors.icon_accent,
+                            _ => colors.icon_muted,
                         };
                         let dir = member
                             .var()
@@ -200,7 +202,11 @@ impl Workspace {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .h(px(t.row_height))
+                            .h(px(if show_scope {
+                                t.row_height * 2.0
+                            } else {
+                                t.row_height
+                            }))
                             .when(t.islands.is_some(), |row| row.rounded(t.px(4.)))
                             .px_2()
                             .gap_2()
@@ -244,11 +250,7 @@ impl Workspace {
                             .when(letters, |row| {
                                 row.child(crate::traces::letter_badge(traced.trace, cx))
                             })
-                            .child(
-                                Icon::new(member_icon(h, member))
-                                    .size(t.px(14.0))
-                                    .color(t.panel.icon_muted),
-                            )
+                            .child(Icon::new(icon).size(t.px(14.0)).color(tint))
                             .when(show_direction, |row| {
                                 row.child(
                                     div()
@@ -278,7 +280,25 @@ impl Workspace {
                                             },
                                         )
                                     })
-                                    .child(name),
+                                    .font_family(t.mono_font)
+                                    .when_some(prefix, |el, path| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(t.ui_size_small))
+                                                .text_color(colors.text_muted)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(SharedString::from(path.to_owned())),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(label),
+                                    ),
                             )
                             .when(shown, |row| {
                                 row.relative().child(
@@ -485,43 +505,7 @@ impl Workspace {
             .size_full()
             .bg(t.panel.bg)
             .child(header)
-            .when(!breadcrumb.is_empty(), |el| {
-                el.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .font_family(t.mono_font)
-                        .text_size(px(t.ui_size_small))
-                        .text_color(colors.text_muted)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(SharedString::from(breadcrumb)),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_none()
-                    .px_2()
-                    .py_1()
-                    .gap_1()
-                    .child(div().flex_1().min_w_0().child(self.filter.clone()))
-                    .child(
-                        icon_button("search-everywhere", IconName::Search, t.panel, t.hover, cx)
-                            .selected(everywhere)
-                            .accessibility_label("Search everywhere")
-                            .tooltip("Search everywhere: variables and generators")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.dispatch(
-                                    Command::SetSearchEverywhere(!everywhere),
-                                    Some(window),
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
+            .child(self.member_filter(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -534,17 +518,7 @@ impl Workspace {
                     })
                     .when(t.islands.is_some(), |el| el.px(t.px(4.)))
                     .child(match placeholder {
-                        Some(text) => div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .px_4()
-                            .text_align(gpui_kit::TextAlign::Center)
-                            .text_size(px(t.ui_size_small))
-                            .text_color(colors.text_placeholder)
-                            .child(div().w_full().min_w_0().whitespace_normal().child(text))
-                            .into_any_element(),
+                        Some(text) => self.empty_members(text, cx).into_any_element(),
                         None => list.into_any_element(),
                     }),
             )

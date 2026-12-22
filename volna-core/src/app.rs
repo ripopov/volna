@@ -318,7 +318,6 @@ pub enum Command {
         modifiers: Modifiers,
     },
     AddAllVars,
-    AddSelectedOrAllVars,
     VariablesKey(Key, Modifiers),
     AddScopeFlat(Traced<ScopeId>),
     AddScopeAsGroup {
@@ -1567,10 +1566,6 @@ impl App {
             Command::AddAllVars => {
                 let members = self.variables.rows.clone();
                 self.add_to_waves(&members);
-            }
-            Command::AddSelectedOrAllVars => {
-                let vars = self.variables.selected_or_all();
-                self.add_to_waves(&vars);
             }
             Command::VariablesKey(key, modifiers) => {
                 if key == Key::Escape && self.variables.selected.is_empty() {

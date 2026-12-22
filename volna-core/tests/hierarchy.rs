@@ -138,7 +138,6 @@ fn mixed_vtr_metadata_icons_and_logger_identity() {
     let traces = doc.traces();
     let mut list = MemberListModel::default();
     list.set_scope(traces, Some(a(pipeline)));
-    assert_eq!(list.title(traces), "Members");
     assert_eq!(list.rows, [a(Member::Generator(0))]);
     assert_eq!(member_icon(h, list.rows[0].item), IconName::Workflow);
     assert_eq!(member_icon(h, Member::Var(0)), IconName::Tags);
@@ -166,7 +165,6 @@ fn mixed_vtr_metadata_icons_and_logger_identity() {
     );
     let log = scope(h, &["soc", "log"]);
     list.set_scope(traces, Some(a(log)));
-    assert_eq!(list.title(traces), "Members");
     assert!(h.is_log(list.rows[0].item));
     assert_eq!(h.member_name(list.rows[0].item), "read_failures");
     list.set_scope(traces, Some(a(scope(h, &["soc", "empty"]))));
@@ -192,7 +190,7 @@ fn search_order_activation_and_keyboard() {
         ix: 0,
         modifiers: Modifiers::default(),
     });
-    app.handle(Command::AddSelectedOrAllVars);
+    app.handle(Command::VariablesKey(Key::Enter, Modifiers::default()));
     assert_eq!(app.panels.focused_waves().unwrap().items().len(), 1);
     app.take_requests();
     app.take_events();
@@ -245,54 +243,46 @@ fn search_order_activation_and_keyboard() {
 fn bulk_add_includes_generators_in_scopes_and_filtered_results() {
     let session = fixture();
     for search in [false, true] {
-        for command in [
-            Command::AddAllVars,
-            Command::AddSelectedOrAllVars,
-            Command::VariablesKey(Key::Enter, Modifiers::default()),
-        ] {
-            let mut app = App::new();
-            app.set_session(session.clone());
-            if search {
-                app.handle(Command::SetSearchEverywhere(true));
-                app.handle(Command::SetFilter("read_".into()));
-            } else {
-                app.handle(Command::SelectScope(TreeNode::scope(a(scope(
-                    session.hierarchy(),
-                    &["soc", "read_bus"],
-                )))));
-            }
-            let expected: Vec<_> = app
-                .variables
-                .rows
-                .iter()
-                .map(|m| session.hierarchy().member_name(m.item).to_owned())
-                .collect();
-            assert_eq!(expected.len(), if search { 3 } else { 2 });
-            if matches!(command, Command::AddAllVars) {
-                app.handle(Command::SelectVar {
-                    ix: 0,
-                    modifiers: Modifiers::default(),
-                });
-            }
-            app.handle(command);
-            let waves = app.panels.focused_waves().unwrap();
-            let names: Vec<_> = waves.items().iter().map(|row| row.name()).collect();
-            assert_eq!(names, expected);
-            assert_eq!(
-                waves
-                    .items()
-                    .iter()
-                    .filter(|row| row.lane().is_some())
-                    .count(),
-                2
-            );
-            assert_eq!(app.panels.len(), 1);
-            let revision = app.history.revision();
-            app.handle(Command::AddAllVars);
-            assert_eq!(app.history.revision(), revision);
-            app.handle(Command::Undo);
-            assert!(app.panels.focused().kind.is_start());
+        let mut app = App::new();
+        app.set_session(session.clone());
+        if search {
+            app.handle(Command::SetSearchEverywhere(true));
+            app.handle(Command::SetFilter("read_".into()));
+        } else {
+            app.handle(Command::SelectScope(TreeNode::scope(a(scope(
+                session.hierarchy(),
+                &["soc", "read_bus"],
+            )))));
         }
+        let expected = if search {
+            vec!["read_valid", "read_request", "read_failures"]
+        } else {
+            vec!["read_request", "write_request"]
+        };
+        app.handle(Command::VariablesKey(Key::Enter, Modifiers::default()));
+        assert!(app.panels.focused().kind.is_start());
+        app.handle(Command::SelectVar {
+            ix: 0,
+            modifiers: Modifiers::default(),
+        });
+        app.handle(Command::AddAllVars);
+        let waves = app.panels.focused_waves().unwrap();
+        let names: Vec<_> = waves.items().iter().map(|row| row.name()).collect();
+        assert_eq!(names, expected);
+        assert_eq!(
+            waves
+                .items()
+                .iter()
+                .filter(|row| row.lane().is_some())
+                .count(),
+            2
+        );
+        assert_eq!(app.panels.len(), 1);
+        let revision = app.history.revision();
+        app.handle(Command::AddAllVars);
+        assert_eq!(app.history.revision(), revision);
+        app.handle(Command::Undo);
+        assert!(app.panels.focused().kind.is_start());
     }
 }
 

@@ -63,6 +63,7 @@ pub fn init_app(cx: &mut App) {
         });
     }
     derived::init(cx);
+    sidebar::init(cx);
     table_panel::init(cx);
     table_filters::init(cx);
     table_columns::init(cx);

@@ -4295,6 +4295,131 @@ fn undo_keys_reach_the_history_and_text_fields_keep_their_own(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn member_filter_edits_and_adds_only_the_chosen_match(cx: &mut TestAppContext) {
+    use gpui_kit::{VisualTestContext, size, test::TestWindowExt as _};
+    init(cx);
+    let host = RootWindow::new(cx);
+    let mut view = VisualTestContext::from_window(host.root.into(), cx);
+    view.simulate_resize(size(px(360.), px(720.)));
+    host.update(&mut view, |ws, _, cx| {
+        ws.set_session(ProceduralTrace::session(100), cx);
+    })
+    .unwrap();
+    view.run_until_parked();
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("compact-hierarchy", cx);
+    });
+    view.run_until_parked();
+    view.update(gpui_kit::test::TestWindowExt::render_frame);
+    let row = view.debug_bounds("member-row-A-0").unwrap().center();
+    view.simulate_click(row, Default::default());
+    view.run_until_parked();
+    view.simulate_click(
+        row,
+        gpui_kit::Modifiers {
+            platform: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Default::default()
+        },
+    );
+    view.run_until_parked();
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    view.update(gpui_kit::test::TestWindowExt::render_frame);
+    let row = view.debug_bounds("member-row-A-0").unwrap();
+    assert!(row.left() >= px(0.) && row.right() <= px(360.));
+    view.update(|window, cx| {
+        window.within("member-filter").click("input-state", cx);
+    });
+    view.simulate_keystrokes("c k left l enter");
+    view.run_until_parked();
+    host.update(&mut view, |ws, _, _| {
+        assert_eq!(ws.app.variables.filter, "clk");
+        assert_eq!(ws.app.variables.count_label(ws.app.doc.traces()), "1 of 2");
+        assert!(ws.app.panels.focused().kind.is_start());
+    })
+    .unwrap();
+    view.simulate_keystrokes("escape enter");
+    view.run_until_parked();
+    host.update(&mut view, |ws, _, _| {
+        assert_eq!(ws.app.variables.filter, "");
+    })
+    .unwrap();
+    view.simulate_keystrokes("down enter");
+    view.run_until_parked();
+    host.update(&mut view, |ws, _, _| {
+        let items = ws.app.panels.focused_waves().unwrap().items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name(), "clk");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn member_filter_keeps_query_and_focus_across_search_ranges(cx: &mut TestAppContext) {
+    use gpui_kit::{VisualTestContext, test::TestWindowExt as _};
+    init(cx);
+    let host = RootWindow::new(cx);
+    let mut view = VisualTestContext::from_window(host.root.into(), cx);
+    host.update(&mut view, |ws, _, cx| {
+        ws.set_session(ProceduralTrace::session(100), cx);
+    })
+    .unwrap();
+    view.run_until_parked();
+    let click = |view: &mut VisualTestContext, id: &'static str| {
+        view.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        });
+        view.run_until_parked();
+    };
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.within("member-filter").click("input-state", cx);
+    });
+    view.simulate_input("VAL");
+    view.run_until_parked();
+    click(&mut view, "member-recover");
+    view.simulate_input("id");
+    view.run_until_parked();
+    host.update(&mut view, |ws, _, _| {
+        assert_eq!(ws.app.variables.filter, "VALid");
+        assert_eq!(ws.app.variables.count_label(ws.app.doc.traces()), "1 match");
+    })
+    .unwrap();
+    click(&mut view, "member-range");
+    choose_menu_action(&mut view, &["This scope"]);
+    host.update(&mut view, |ws, _, _| {
+        assert_eq!(ws.app.variables.filter, "VALid");
+        assert_eq!(ws.app.variables.count_label(ws.app.doc.traces()), "0 of 2");
+    })
+    .unwrap();
+    view.simulate_input("x");
+    view.run_until_parked();
+    host.update(&mut view, |ws, _, _| {
+        assert_eq!(ws.app.variables.filter, "VALidx");
+    })
+    .unwrap();
+    click(&mut view, "clear-member-filter");
+    host.update(&mut view, |ws, _, _| {
+        assert_eq!(ws.app.variables.filter, "");
+    })
+    .unwrap();
+    view.simulate_input("rst");
+    view.run_until_parked();
+    view.simulate_keystrokes("down enter");
+    view.run_until_parked();
+    host.update(&mut view, |ws, _, _| {
+        assert_eq!(
+            ws.app.panels.focused_waves().unwrap().items()[0].name(),
+            "rst_n"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn marker_walk_keys_move_the_cursor(cx: &mut TestAppContext) {
     use gpui_kit::VisualTestContext;
     init(cx);
@@ -6434,7 +6559,7 @@ fn numbered_markers_work_from_workspace_table_and_transaction_details(cx: &mut T
     vcx.simulate_keystrokes("1 2 3 ctrl-3");
     window
         .update(&mut vcx, |ws, _, cx| {
-            assert_eq!(ws.filter.read(cx).text(), "123");
+            assert_eq!(ws.filter.read(cx).value().as_str(), "123");
             assert_eq!(ws.app.doc.shared.cursor, Some(time + 1));
             assert_eq!(ws.app.doc.markers().len(), 2);
         })
