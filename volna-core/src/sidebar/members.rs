@@ -2,6 +2,9 @@
 //! metadata and keyboard behavior.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
+
+use regex::Regex;
 
 use super::Key;
 use crate::geometry::Modifiers;
@@ -74,6 +77,7 @@ pub fn describe(h: &Hierarchy, member: Member) -> String {
 pub struct MemberListModel {
     pub scope: Option<Traced<ScopeId>>,
     pub filter: String,
+    matcher: Option<Regex>,
     pub rows: Vec<Traced<Member>>,
     pub search_everywhere: bool,
     pub truncated: bool,
@@ -90,37 +94,92 @@ pub struct MemberKeyOutcome {
     pub focus_filter: bool,
 }
 
-/// Byte range to highlight in the original name for a lowercased query.
-#[must_use]
-pub fn member_match(name: &str, lower: &str) -> Option<std::ops::Range<usize>> {
-    if lower.is_empty() {
+#[derive(Default)]
+pub struct MemberHighlights {
+    pub scope: Vec<Range<usize>>,
+    pub name: Vec<Range<usize>>,
+}
+
+fn compile_filter(query: &str, whole_trace: bool) -> Option<Regex> {
+    if query.is_empty() {
         return None;
     }
-    if name.is_ascii() {
-        let start = name
-            .as_bytes()
-            .windows(lower.len())
-            .position(|w| w.eq_ignore_ascii_case(lower.as_bytes()))?;
-        return Some(start..start + lower.len());
+    let mut pattern = String::from("(?is)");
+    let wildcard = query.contains(['*', '?']);
+    if wildcard {
+        // A path can begin at any scope boundary, including below the trace root.
+        pattern.push_str(if whole_trace { r"(?:\A|\.)" } else { r"\A" });
     }
-    let start = name.to_lowercase().find(lower)?;
-    let end = start + lower.len();
-    // A lowercase character can span a different number of bytes than the original.
-    let mut offset = 0;
-    let mut first = None;
-    for (index, ch) in name.char_indices() {
-        offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-        if offset > start {
-            first.get_or_insert(index);
+    // Capture only the parts the user specified, leaving text consumed by * unmarked.
+    for (index, part) in query.split('*').enumerate() {
+        if index > 0 {
+            pattern.push_str(".*");
         }
-        if offset >= end {
-            return Some(first?..index + ch.len_utf8());
+        if !part.is_empty() {
+            pattern.push('(');
+            pattern.push_str(&regex::escape(part).replace(r"\?", "."));
+            pattern.push(')');
         }
     }
-    None
+    // Whole-trace searches can stop partway through a path or member name.
+    if wildcard && !whole_trace {
+        pattern.push_str(r"\z");
+    }
+    Regex::new(&pattern).ok()
+}
+
+fn matching_members<'a>(h: &'a Hierarchy, matcher: &'a Regex) -> impl Iterator<Item = Member> + 'a {
+    let members = (0..h.var_count())
+        .map(Member::Var)
+        .chain((0..h.generators().len()).map(Member::Generator));
+    let mut path = String::new();
+    let mut prefix = None;
+    members.filter(move |&member| {
+        let Member::Var(id) = member else {
+            return matcher.is_match(&h.member_path(member));
+        };
+        // Adjacent signals often share a deep scope. Reuse its path without reordering results.
+        let var = h.var(id);
+        if let Some((scope, len)) = prefix
+            && scope == var.scope
+        {
+            path.truncate(len);
+            path.push_str(var.name);
+        } else {
+            path = h.full_name(id);
+            prefix = Some((var.scope, path.len() - var.name.len()));
+        }
+        matcher.is_match(&path)
+    })
 }
 
 impl MemberListModel {
+    #[must_use]
+    pub fn highlights(&self, name: &str, path: Option<&str>) -> MemberHighlights {
+        let mut highlights = MemberHighlights::default();
+        let text = path.unwrap_or(name);
+        let Some(matcher) = &self.matcher else {
+            return highlights;
+        };
+        let Some(prefix) = text.strip_suffix(name) else {
+            return highlights;
+        };
+        let split = prefix.len();
+        for captures in matcher.captures_iter(text) {
+            for hit in captures.iter().skip(1).flatten() {
+                if hit.start() < split {
+                    highlights.scope.push(hit.start()..hit.end().min(split));
+                }
+                if hit.end() > split {
+                    highlights
+                        .name
+                        .push(hit.start().saturating_sub(split)..hit.end() - split);
+                }
+            }
+        }
+        highlights
+    }
+
     pub fn reset(&mut self, traces: &TraceSet) {
         self.scope = None;
         self.search_everywhere = false;
@@ -141,48 +200,42 @@ impl MemberListModel {
         self.selected.clear();
         self.anchor = None;
         self.truncated = false;
-        let filter = self.filter.to_lowercase();
-        let matches = |name: &str| filter.is_empty() || member_match(name, &filter).is_some();
-        match self.scope.filter(|_| !self.search_everywhere) {
-            Some(scope) => {
-                let Some(h) = traces.session(scope.trace).map(|s| s.hierarchy()) else {
-                    return;
-                };
-                let s = h.scope(scope.item);
+        self.matcher = compile_filter(&self.filter, self.whole_trace());
+        if self.is_searching() && self.matcher.is_none() {
+            return;
+        }
+        if let Some(scope) = self.scope.filter(|_| !self.search_everywhere) {
+            let Some(h) = traces.session(scope.trace).map(|s| s.hierarchy()) else {
+                return;
+            };
+            let matches = |name: &str| self.matcher.as_ref().is_none_or(|re| re.is_match(name));
+            let s = h.scope(scope.item);
+            self.rows.extend(
+                s.vars
+                    .iter()
+                    .filter(|&v| matches(h.var_name(v)))
+                    .map(|v| scope.with(Member::Var(v))),
+            );
+            self.rows.extend(
+                s.generators
+                    .iter()
+                    .filter(|&g| matches(&h.generators()[g].name))
+                    .map(|g| scope.with(Member::Generator(g))),
+            );
+        } else if let Some(matcher) = &self.matcher {
+            for (trace, session) in traces.loaded() {
+                let room = MAX_SEARCH_ROWS + 1 - self.rows.len();
                 self.rows.extend(
-                    s.vars
-                        .iter()
-                        .filter(|&v| matches(h.var_name(v)))
-                        .map(|v| scope.with(Member::Var(v))),
+                    matching_members(session.hierarchy(), matcher)
+                        .take(room)
+                        .map(|m| Traced::new(trace, m)),
                 );
-                self.rows.extend(
-                    s.generators
-                        .iter()
-                        .filter(|&g| matches(&h.generators()[g].name))
-                        .map(|g| scope.with(Member::Generator(g))),
-                );
-            }
-            None if !filter.is_empty() => {
-                for (trace, session) in traces.loaded() {
-                    let h = session.hierarchy();
-                    let members = (0..h.var_count())
-                        .map(Member::Var)
-                        .chain((0..h.generators().len()).map(Member::Generator));
-                    let room = MAX_SEARCH_ROWS + 1 - self.rows.len();
-                    self.rows.extend(
-                        members
-                            .filter(|&m| matches(h.member_name(m)))
-                            .take(room)
-                            .map(|m| Traced::new(trace, m)),
-                    );
-                    if self.rows.len() > MAX_SEARCH_ROWS {
-                        break;
-                    }
+                if self.rows.len() > MAX_SEARCH_ROWS {
+                    break;
                 }
-                self.truncated = self.rows.len() > MAX_SEARCH_ROWS;
-                self.rows.truncate(MAX_SEARCH_ROWS);
             }
-            None => {}
+            self.truncated = self.rows.len() > MAX_SEARCH_ROWS;
+            self.rows.truncate(MAX_SEARCH_ROWS);
         }
     }
 
@@ -286,8 +339,10 @@ impl MemberListModel {
             Some("Open a trace to browse variables")
         } else if !self.rows.is_empty() {
             None
+        } else if self.is_searching() && self.matcher.is_none() {
+            Some("Filter too complex. Try a shorter pattern.")
         } else if self.whole_trace() && !self.is_searching() {
-            Some("Type a member name to search all scopes")
+            Some("Type a member name or path to search all scopes")
         } else if !self.whole_trace()
             && let Some(scope) = self.scope_of(traces).map(|(h, id)| h.scope(id))
             && scope.vars.is_empty()
@@ -366,7 +421,8 @@ pub fn shape_icon(shape: SignalShape) -> IconName {
 
 #[cfg(test)]
 mod tests {
-    use super::member_match;
+    use super::MemberListModel;
+    use crate::trace::TraceSet;
 
     #[test]
     fn mixed_case_queries_highlight_the_original_member_spelling() {
@@ -376,8 +432,28 @@ mod tests {
             ("\u{212A}elvin", "kel", "\u{212A}el"),
             ("\u{212A}elvin", "elv", "elv"),
         ] {
-            let highlight = member_match(name, filter).unwrap();
-            assert_eq!(&name[highlight], expected);
+            let mut list = MemberListModel::default();
+            list.set_filter(&TraceSet::default(), filter);
+            let highlights = list.highlights(name, None);
+            assert_eq!(&name[highlights.name[0].clone()], expected);
         }
+    }
+
+    #[test]
+    fn path_highlights_follow_the_scope_and_name_lines() {
+        let mut list = MemberListModel::default();
+        list.set_filter(&TraceSet::default(), "GPU?.data*valid");
+        let path = "top.gpuλ.Data_0_Valid";
+        let name = "Data_0_Valid";
+        let highlights = list.highlights(name, Some(path));
+        assert_eq!(&path[highlights.scope[0].clone()], "gpuλ.");
+        assert_eq!(
+            highlights
+                .name
+                .into_iter()
+                .map(|range| &name[range])
+                .collect::<Vec<_>>(),
+            ["Data", "Valid"]
+        );
     }
 }

@@ -180,11 +180,19 @@ fn search_order_activation_and_keyboard() {
     app.handle(Command::SetSearchEverywhere(true));
     app.handle(Command::SetFilter("read_".into()));
     let rows = app.variables.rows.clone();
-    let members: Vec<Member> = rows.iter().map(|m| m.item).collect();
-    assert!(matches!(
-        members.as_slice(),
-        [Member::Var(_), Member::Generator(_), Member::Generator(_)]
-    ));
+    let members: Vec<_> = rows
+        .iter()
+        .map(|m| session.hierarchy().member_name(m.item))
+        .collect();
+    assert_eq!(
+        members,
+        [
+            "read_valid",
+            "read_request",
+            "write_request",
+            "read_failures"
+        ]
+    );
     assert!(app.variables.show_scope());
     app.handle(Command::SelectVar {
         ix: 0,
@@ -194,7 +202,7 @@ fn search_order_activation_and_keyboard() {
     assert_eq!(app.panels.focused_waves().unwrap().items().len(), 1);
     app.take_requests();
     app.take_events();
-    app.handle(Command::ActivateMembers(vec![rows[1], rows[2]]));
+    app.handle(Command::ActivateMembers(vec![rows[1], rows[3]]));
     let requests = app.take_requests();
     assert!(matches!(
         requests.as_slice(),
@@ -240,6 +248,133 @@ fn search_order_activation_and_keyboard() {
 }
 
 #[test]
+fn scoped_wildcards_match_the_entire_member_name() {
+    let session = fixture();
+    let h = session.hierarchy();
+    let mut app = App::new();
+    app.set_session(session.clone());
+    let bus = scope(h, &["soc", "read_bus"]);
+    app.handle(Command::SelectScope(TreeNode::scope(a(bus))));
+    let mut search = |query: &str| {
+        app.handle(Command::SetFilter(query.into()));
+        app.variables
+            .rows
+            .iter()
+            .map(|row| h.member_name(row.item))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(search("REQ"), ["read_request", "write_request"]);
+    assert_eq!(search("re*"), ["read_request"]);
+    assert_eq!(search("read*_request"), ["read_request"]);
+    assert!(search("read_[r]equest").is_empty());
+    assert_eq!(search("????_request"), ["read_request"]);
+    assert_eq!(search("W*e_req*"), ["write_request"]);
+    assert_eq!(search("*_request"), ["read_request", "write_request"]);
+    assert!(search("*_req").is_empty());
+    assert!(search("read_bus.*").is_empty());
+    assert_eq!(search(""), ["read_request", "write_request"]);
+}
+
+fn gpu_document() -> volna_core::Document {
+    let mut h = fixture().hierarchy().to_builder();
+    let mut parent = h.roots[0];
+    h.scopes[parent].name = "root".into();
+    for part in ["system", "Shader", "CUPair0"] {
+        parent = h.push_scope(part.into(), "module".into(), Some(parent));
+    }
+    for unit in ["CU0", "CU1"] {
+        let id = h.push_scope(unit.into(), "module".into(), Some(parent));
+        let lds = h.push_scope("LDS".into(), "module".into(), Some(id));
+        for name in ["occupancy_bytes", "rd_bytes"] {
+            let mut signal = h.vars[0].clone();
+            signal.scope = lds;
+            signal.name = name.into();
+            h.scopes[lds].vars.push(h.vars.len());
+            h.vars.push(signal);
+        }
+    }
+    hierarchy_document(h)
+}
+
+fn search_paths(
+    doc: &volna_core::Document,
+    list: &mut MemberListModel,
+    query: &str,
+) -> Vec<String> {
+    list.set_filter(doc.traces(), query);
+    list.rows
+        .iter()
+        .map(|row| doc.hierarchy(row.trace).unwrap().member_path(row.item))
+        .collect()
+}
+
+#[test]
+fn removing_the_dot_from_a_scope_search_keeps_its_signals() {
+    let doc = gpu_document();
+    let mut list = MemberListModel::default();
+    for query in ["CU0.", "CU0", "cu0", "CU0*"] {
+        assert_eq!(
+            search_paths(&doc, &mut list, query),
+            [
+                "root.system.Shader.CUPair0.CU0.LDS.occupancy_bytes",
+                "root.system.Shader.CUPair0.CU0.LDS.rd_bytes"
+            ],
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn partial_member_names_narrow_a_whole_trace_wildcard_search_as_you_type() {
+    let doc = gpu_document();
+    let mut list = MemberListModel::default();
+    assert_eq!(search_paths(&doc, &mut list, "CUPair*").len(), 4);
+    for query in ["CUPair*o", "CUPair*oc", "CUPair*occ", "cupair*occ*"] {
+        assert_eq!(
+            search_paths(&doc, &mut list, query),
+            [
+                "root.system.Shader.CUPair0.CU0.LDS.occupancy_bytes",
+                "root.system.Shader.CUPair0.CU1.LDS.occupancy_bytes"
+            ],
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn whole_trace_filters_can_start_at_any_scope_and_cross_levels() {
+    let session = fixture();
+    let h = session.hierarchy();
+    let mut app = App::new();
+    app.set_session(session.clone());
+    app.handle(Command::SetSearchEverywhere(true));
+    let mut search = |query: &str| {
+        app.handle(Command::SetFilter(query.into()));
+        app.variables
+            .rows
+            .iter()
+            .map(|row| h.member_path(row.item))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        search("read*"),
+        [
+            "soc.read_valid",
+            "soc.read_bus.read_request",
+            "soc.read_bus.write_request",
+            "soc.log.read_failures"
+        ]
+    );
+    assert_eq!(search("soc.read_v"), ["soc.read_valid"]);
+    assert_eq!(search("CPU.*"), ["soc.cpu.thread0.instructions"]);
+    assert_eq!(search("*.thread?.ins*"), ["soc.cpu.thread0.instructions"]);
+    assert_eq!(search("read_bus.w*"), ["soc.read_bus.write_request"]);
+    assert_eq!(search("soc.*failures"), ["soc.log.read_failures"]);
+    assert!(search("bus.*").is_empty());
+    assert!(search("thread.*").is_empty());
+}
+
+#[test]
 fn bulk_add_includes_generators_in_scopes_and_filtered_results() {
     let session = fixture();
     for search in [false, true] {
@@ -255,7 +390,12 @@ fn bulk_add_includes_generators_in_scopes_and_filtered_results() {
             )))));
         }
         let expected = if search {
-            vec!["read_valid", "read_request", "read_failures"]
+            vec![
+                "read_valid",
+                "read_request",
+                "write_request",
+                "read_failures",
+            ]
         } else {
             vec!["read_request", "write_request"]
         };
@@ -275,7 +415,7 @@ fn bulk_add_includes_generators_in_scopes_and_filtered_results() {
                 .iter()
                 .filter(|row| row.lane().is_some())
                 .count(),
-            2
+            if search { 3 } else { 2 }
         );
         assert_eq!(app.panels.len(), 1);
         let revision = app.history.revision();
@@ -298,7 +438,7 @@ fn search_cap_counts_all_kinds_and_deep_trees_are_iterative() {
     assert!(list.truncated);
     h.vars.truncate(4996);
     list.rebuild(hierarchy_document(h).traces());
-    assert_eq!(list.rows.len(), 4998);
+    assert_eq!(list.rows.len(), 4999);
     assert!(!list.truncated);
     let mut h = volna_trace::data::HierarchyBuilder::default();
     let mut parent = None;

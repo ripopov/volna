@@ -4357,6 +4357,38 @@ fn member_filter_edits_and_adds_only_the_chosen_match(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn member_filter_expands_a_path_search_and_adds_the_matching_signal(cx: &mut TestAppContext) {
+    use gpui_kit::{VisualTestContext, test::TestWindowExt as _};
+    init(cx);
+    let host = RootWindow::new(cx);
+    let mut view = VisualTestContext::from_window(host.root.into(), cx);
+    host.update(&mut view, |ws, _, cx| {
+        ws.set_session(ProceduralTrace::session(100), cx);
+    })
+    .unwrap();
+    view.run_until_parked();
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.within("member-filter").click("input-state", cx);
+    });
+    view.simulate_input("core.v?l*");
+    view.run_until_parked();
+    view.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("member-recover", cx);
+    });
+    view.run_until_parked();
+    view.simulate_keystrokes("down enter");
+    view.run_until_parked();
+    host.update(&mut view, |ws, _, _| {
+        let items = ws.app.panels.focused_waves().unwrap().items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name(), "valid");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn member_filter_keeps_query_and_focus_across_search_ranges(cx: &mut TestAppContext) {
     use gpui_kit::{VisualTestContext, test::TestWindowExt as _};
     init(cx);

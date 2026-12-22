@@ -1,10 +1,11 @@
-//! Member name editing and scope selection.
+//! Member filtering and scope selection.
 
 use gpui_kit::component::{
     Disableable, Sizable,
     button::Button,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
+    tooltip::Tooltip,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -32,7 +33,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter members"));
+        let filter = cx.new(|cx| InputState::new(window, cx));
         cx.subscribe(&filter, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 let text = input.read(cx).value();
@@ -68,19 +69,30 @@ impl Workspace {
     }
 
     pub(super) fn member_filter(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = *theme(cx);
         let vars = &self.app.variables;
         let traces = self.app.doc.traces();
+        let whole = vars.whole_trace();
+        let placeholder = if whole {
+            "Filter members or paths"
+        } else {
+            "Filter members"
+        };
+        if self.filter_placeholder != placeholder {
+            self.filter_placeholder = placeholder;
+            self.filter.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+            });
+        }
         if self.filter.read(cx).value().as_str() != vars.filter {
             self.filter.update(cx, |input, cx| {
                 input.set_value(vars.filter.clone(), window, cx);
             });
         }
-        let whole = vars.whole_trace();
         let global_label = if traces.is_combined() {
             "All traces"
         } else {
@@ -136,9 +148,25 @@ impl Workspace {
             .h(t.px(28.))
             .aria_label("Filter members")
             .prefix(
-                Icon::new(IconName::Search)
-                    .size(t.px(14.))
-                    .color(t.input.icon_muted),
+                div()
+                    .id("member-filter-help")
+                    .tooltip_show_delay(crate::ui::tooltip::delay(cx))
+                    .tooltip(move |window, cx| {
+                        let example = if whole {
+                            "Try gpu*val to find gpu0.data_valid"
+                        } else {
+                            "Try *_valid or data_?"
+                        };
+                        Tooltip::new(format!(
+                            "* matches any text, ? matches one character.\n{example}"
+                        ))
+                        .build(window, cx)
+                    })
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size(t.px(14.))
+                            .color(t.input.icon_muted),
+                    ),
             )
             .when(!vars.filter.is_empty(), |input| {
                 input.suffix(

@@ -10,7 +10,7 @@ use gpui_kit::{
 use volna_core::app::Command;
 use volna_core::sidebar::Key;
 use volna_core::sidebar::icons::{direction_icon, member_icon};
-use volna_core::sidebar::members::{describe, member_detail, member_match};
+use volna_core::sidebar::members::{describe, member_detail};
 use volna_core::trace::Traced;
 use volna_trace::data::Member;
 
@@ -104,7 +104,6 @@ impl Workspace {
         };
         let vars = &self.app.variables;
         let count = vars.rows.len();
-        let filter = vars.filter.to_lowercase();
         let show_scope = vars.show_scope();
         let traces = self.app.doc.traces();
         let show_direction = vars.show_direction(traces);
@@ -153,17 +152,16 @@ impl Workspace {
                         let name = h.member_name(member);
                         let path = show_scope.then(|| h.member_path(member));
                         let prefix = path.as_deref().and_then(|path| path.strip_suffix(name));
-                        let label = gpui_kit::StyledText::new(SharedString::from(name.to_owned()))
-                            .with_highlights(member_match(name, &filter).map(|range| {
-                                (
-                                    range,
-                                    gpui_kit::HighlightStyle {
-                                        color: Some(colors.icon_accent),
-                                        background_color: Some(colors.icon_accent.alpha(0.14)),
-                                        ..Default::default()
-                                    },
-                                )
-                            }));
+                        let highlights = this.app.variables.highlights(name, path.as_deref());
+                        let label = |text: &str, ranges: Vec<std::ops::Range<usize>>| {
+                            let style = gpui_kit::HighlightStyle {
+                                color: Some(colors.icon_accent),
+                                background_color: Some(colors.icon_accent.alpha(0.14)),
+                                ..Default::default()
+                            };
+                            gpui_kit::StyledText::new(SharedString::from(text.to_owned()))
+                                .with_highlights(ranges.into_iter().map(|range| (range, style)))
+                        };
                         let icon = member_icon(h, member);
                         let tint = match icon {
                             IconName::Activity => t.wave_signal,
@@ -289,7 +287,7 @@ impl Workspace {
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_ellipsis()
-                                                .child(SharedString::from(path.to_owned())),
+                                                .child(label(path, highlights.scope)),
                                         )
                                     })
                                     .child(
@@ -297,7 +295,7 @@ impl Workspace {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .child(label),
+                                            .child(label(name, highlights.name)),
                                     ),
                             )
                             .when(shown, |row| {
