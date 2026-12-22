@@ -49,9 +49,9 @@ default = []
 
 [dependencies]
 vtr-progress = { version = "0.1.0", path = "../vtr/vtr-progress" }
-volna-trace = { version = "0.2.0", path = "../volna-trace" }
+volna-trace = { version = "0.2.1", path = "../volna-trace" }
 gpui-kit = { version = "=0.11.0", features = ["profiler"] }
-volna-core = { version = "0.2.0", path = "../volna-core" }
+volna-core = { version = "0.2.1", path = "../volna-core" }
 anyhow = "1"
 futures = "0.3"
 hdrhistogram = { version = "7", default-features = false }
@@ -79,7 +79,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 embed-resource = "3"
 
 [dev-dependencies]
-volna-core = { version = "0.2.0", path = "../volna-core", features = ["testing"] }
+volna-core = { version = "0.2.1", path = "../volna-core", features = ["testing"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 gpui-kit = { version = "=0.11.0", features = ["test-support"] }
