@@ -77,7 +77,7 @@ function run(command, args, options = {}) {
   return result.stdout;
 }
 
-export async function buildWebViewer(destination) {
+export async function buildWebViewer(destination, { optimizeForSize = false } = {}) {
   const metadata = JSON.parse(
     run(
       "cargo",
@@ -105,6 +105,7 @@ export async function buildWebViewer(destination) {
     {
       env: {
         ...wasmBuildEnvironment(),
+        ...(optimizeForSize ? { CARGO_PROFILE_RELEASE_OPT_LEVEL: "s", CARGO_PROFILE_RELEASE_LTO: "thin" } : {}),
         CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:
           "-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=4294967296 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base",
       },
@@ -119,6 +120,7 @@ export async function buildWebViewer(destination) {
     destination,
     "--out-name",
     "volna",
+    ...(optimizeForSize ? ["--remove-name-section"] : []),
     join(
       metadata.target_directory,
       "wasm32-unknown-unknown",

@@ -7,7 +7,7 @@ function waitForLoad() {
   });
 }
 
-export async function ensureIsolation() {
+export async function ensureIsolation(preload) {
   if (crossOriginIsolated) return;
   if (!isSecureContext || !navigator.serviceWorker) {
     throw new Error('Background workers require HTTPS and cross-origin isolation.');
@@ -20,7 +20,8 @@ export async function ensureIsolation() {
     throw new Error('Cross-origin isolation is unavailable. Enable COOP: same-origin and COEP: require-corp on the server.');
   }
   await navigator.serviceWorker.register(new URL('isolation-worker.js', import.meta.url));
-  await navigator.serviceWorker.ready;
+  const registration = await navigator.serviceWorker.ready;
+  registration.active.postMessage({ preload });
   // A hard reload bypasses the active worker, leaving controller null without firing controllerchange;
   // once ready resolves, wait for the current load to settle before reloading so Chromium does not
   // drop location.reload() during an in-progress hard reload or right after history.replaceState().

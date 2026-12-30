@@ -1,6 +1,7 @@
 import { ensureIsolation } from '../isolation.js';
 import { Conversion, conversionStatus } from './conversion.js';
-import { trackDownload } from './startup.js';
+import { assets } from './assets.js';
+import { selectViewer, viewerResponse } from './startup.js';
 
 const base = new URL('../', import.meta.url);
 const status = document.getElementById('viewer-status');
@@ -31,7 +32,14 @@ const labelViewerInputs = () => {
   });
 };
 new MutationObserver(labelViewerInputs).observe(document.body, { childList: true, subtree: true });
-const startupTimer = setTimeout(() => showError('The viewer did not start. Check browser graphics support and reload this page.'), 30000);
+let startupTimer;
+function startupStage(message) {
+  clearTimeout(startupTimer);
+  if (statusText.textContent !== message) statusText.textContent = message;
+  startupTimer = setTimeout(() => {
+    statusText.textContent = message + ' Taking longer than usual. You can keep waiting or reload.';
+  }, 30000);
+}
 
 function showError(message) {
   startupProgress.hidden = true;
@@ -236,6 +244,7 @@ window.volnaWorkspace = json => {
 };
 
 window.volnaReady = () => {
+  navigator.serviceWorker?.controller?.postMessage('viewer-ready');
   clearTimeout(startupTimer);
   startupProgress.hidden = true;
   status.hidden = true;
@@ -259,32 +268,50 @@ window.volnaViewerState = state => {
   }
 };
 
+let downloadFailure;
 try {
-  await ensureIsolation();
+  startupStage('Preparing the Volna viewer…');
+  await ensureIsolation(new URL(assets.brotli.path, base).href);
   if (!crossOriginIsolated || typeof SharedArrayBuffer === 'undefined') {
     throw new Error('Background workers require HTTPS and cross-origin isolation. Configure Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp.');
   }
   if (typeof Atomics.waitAsync !== 'function') {
     throw new Error('Background workers require Atomics.waitAsync. Update to a browser that supports it.');
   }
-  viewer = await import(new URL('viewer/pkg/volna.js', base));
-  statusText.textContent = 'Downloading the Volna viewer…';
-  const response = await fetch(new URL('viewer/pkg/volna_bg.wasm', base));
-  const wasm = trackDownload(response, fraction => {
-    if (fraction === null) {
-      startupProgress.removeAttribute('aria-valuenow');
-      startupProgress.style.removeProperty('--progress');
-    } else {
-      startupProgress.setAttribute('aria-valuenow', String(Math.floor(fraction * 100)));
-      startupProgress.style.setProperty('--progress', `${fraction * 100}%`);
-    }
+  const downloading = 'Downloading the Volna viewer…';
+  startupStage(downloading);
+  const [module, asset] = await Promise.all([
+    import(new URL('viewer/pkg/volna.js', base)),
+    selectViewer(assets),
+  ]);
+  viewer = module;
+  const url = new URL(asset.path, base);
+  const start = performance.now();
+  let lastProgress = -1;
+  const wasm = viewerResponse(url, asset, (received, total) => {
+    const progress = Math.floor(received / total * 100);
+    if (lastProgress === progress) return;
+    lastProgress = progress;
+    const elapsed = (performance.now() - start) / 1000;
+    const rate = received / elapsed;
+    const estimate = elapsed > 1 && received > 0.05 * total
+      ? ` · ${(rate / 1e6).toFixed(2)} MB/s · ~${Math.ceil((total - received) / rate)} s left` : '';
+    startupStage(`${downloading} ${progress}%${estimate}`);
+    startupProgress.setAttribute('aria-valuenow', String(progress));
+    startupProgress.style.setProperty('--progress', `${progress}%`);
+  }, attempt => {
+    lastProgress = -1;
+    startupStage(`Download interrupted. Retrying (${attempt}/2)…`);
   }, () => {
-    statusText.textContent = 'Starting the Volna viewer…';
+    startupStage('Starting the Volna viewer…');
     startupProgress.removeAttribute('aria-valuenow');
     startupProgress.style.removeProperty('--progress');
-  });
+  }, error => { downloadFailure = error; });
   await viewer.default({ module_or_path: wasm });
 } catch (cause) {
   clearTimeout(startupTimer);
-  showError(`The viewer could not start: ${cause.message}`);
+  const retry = document.getElementById('retry-startup');
+  retry.hidden = false;
+  retry.onclick = () => location.reload();
+  showError(`The viewer could not start: ${(downloadFailure ?? cause).message}`);
 }

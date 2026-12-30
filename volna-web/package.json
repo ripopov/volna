@@ -13,5 +13,8 @@
   },
   "devDependencies": {
     "playwright": "^1.58.2"
+  },
+  "dependencies": {
+    "brotli-dec-wasm": "2.3.2"
   }
 }

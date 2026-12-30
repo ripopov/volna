@@ -48,12 +48,24 @@ try {
   let releaseWasm, wasmRequested;
   const wasmRequest = new Promise(resolve => { wasmRequested = resolve; });
   const wasmResponse = new Promise(resolve => { releaseWasm = resolve; });
-  const wasmRoute = `${origin}${base}viewer/pkg/volna_bg.wasm`;
+  const wasmRoute = `${origin}${base}viewer/pkg/volna-*.{wasm,bin}`;
+  const retryPage = await behaviorContext.newPage();
+  await retryPage.route(wasmRoute, route => route.fulfill({ status: 503 }));
+  await retryPage.goto(`${origin}${base}`);
+  await retryPage.getByRole('alert').waitFor();
+  assert.match(await retryPage.getByRole('alert').innerText(), /503/);
+  await retryPage.screenshot({ path: `${results}/viewer-retry.png` });
+  await retryPage.unroute(wasmRoute);
+  await retryPage.getByRole('button', { name: 'Retry' }).click();
+  await retryPage.locator('body[data-workspace-restored="true"]').waitFor({ timeout: 60000 });
+  await retryPage.close();
+
   await page.route(wasmRoute, async route => {
     wasmRequested();
     await wasmResponse;
     await route.continue();
   });
+  await page.clock.install();
   const response = await page.goto(`${origin}${base}`);
   assert.equal(response.status(), 200);
   assert.equal(await page.title(), 'Volna Web App');
@@ -61,6 +73,10 @@ try {
   assert.equal(await page.locator('#viewer-message').textContent(), 'Downloading the Volna viewer…');
   assert.equal(await page.getByRole('progressbar', { name: 'Viewer startup progress' }).isVisible(), true);
   await page.screenshot({ path: `${results}/viewer-startup.png` });
+  await page.clock.fastForward(31000);
+  await page.screenshot({ path: `${results}/viewer-waiting.png` });
+  assert.equal(await page.locator('#viewer-error').isVisible(), false);
+  assert.match(await page.locator('#viewer-message').innerText(), /Downloading/);
   releaseWasm();
   await page.locator('body[data-workspace-restored="true"]').waitFor({ timeout: 60000 });
   await page.unroute(wasmRoute);

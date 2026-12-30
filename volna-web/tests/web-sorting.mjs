@@ -18,6 +18,7 @@ const generated = spawnSync('cargo', ['run', '-q', '-p', 'volna-core', '--exampl
 assert.equal(generated.status, 0);
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
 let headers = true;
+let staticViewerDownloads = 0;
 const server = createServer(async (req, res) => {
   try {
     const file = await builtFile(root, new URL(req.url, 'http://localhost').pathname);
@@ -25,6 +26,7 @@ const server = createServer(async (req, res) => {
       res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
       res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
     }
+    if (!headers && file.endsWith('.bin')) staticViewerDownloads++;
     res.setHeader('Content-Type', mime[extname(file)] || 'application/octet-stream');
     res.end(await readFile(file));
   } catch { res.writeHead(404).end(); }
@@ -306,6 +308,11 @@ try {
   await staticPage.locator('body[data-workspace-restored="true"]').waitFor({ timeout: 60000 });
   assert.equal(await staticPage.evaluate(() => crossOriginIsolated), true);
   assert.equal(await staticPage.evaluate(() => !!navigator.serviceWorker.controller), true);
+  await staticContext.setOffline(true);
+  await staticPage.reload();
+  await staticPage.locator('body[data-workspace-restored="true"]').waitFor({ timeout: 15000 });
+  assert.equal(await staticPage.evaluate(() => crossOriginIsolated), true);
+  assert.equal(staticViewerDownloads, 1);
   await staticContext.close();
   console.log('Static hosting without response headers: isolation bootstrap, hard reload, and worker pool passed');
 
