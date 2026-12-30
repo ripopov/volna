@@ -278,13 +278,14 @@ try {
   if (typeof Atomics.waitAsync !== 'function') {
     throw new Error('Background workers require Atomics.waitAsync. Update to a browser that supports it.');
   }
-  const downloading = 'Downloading the Volna viewer…';
-  startupStage(downloading);
+  startupStage('Preparing the viewer download…');
   const [module, asset] = await Promise.all([
     import(new URL('viewer/pkg/volna.js', base)),
     selectViewer(assets),
   ]);
   viewer = module;
+  const downloading = `Downloading the Volna viewer… ${(asset.size / 1e6).toFixed(2)} MB`;
+  startupStage(downloading);
   const url = new URL(asset.path, base);
   const start = performance.now();
   let lastProgress = -1;
@@ -296,7 +297,7 @@ try {
     const rate = received / elapsed;
     const estimate = elapsed > 1 && received > 0.05 * total
       ? ` · ${(rate / 1e6).toFixed(2)} MB/s · ~${Math.ceil((total - received) / rate)} s left` : '';
-    startupStage(`${downloading} ${progress}%${estimate}`);
+    startupStage(`${downloading} · ${progress}%${estimate}`);
     startupProgress.setAttribute('aria-valuenow', String(progress));
     startupProgress.style.setProperty('--progress', `${progress}%`);
   }, attempt => {

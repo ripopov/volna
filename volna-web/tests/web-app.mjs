@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
@@ -61,7 +61,8 @@ try {
   await retryPage.close();
 
   await page.route(wasmRoute, async route => {
-    wasmRequested();
+    const file = await builtFile(root, new URL(route.request().url()).pathname);
+    wasmRequested((await stat(file)).size);
     await wasmResponse;
     await route.continue();
   });
@@ -69,14 +70,15 @@ try {
   const response = await page.goto(`${origin}${base}`);
   assert.equal(response.status(), 200);
   assert.equal(await page.title(), 'Volna Web App');
-  await wasmRequest;
-  assert.equal(await page.locator('#viewer-message').textContent(), 'Downloading the Volna viewer…');
+  const sizeMB = ((await wasmRequest) / 1_000_000).toFixed(2);
+  const downloadMessage = `Downloading the Volna viewer… ${sizeMB} MB`;
+  assert.equal(await page.locator('#viewer-message').textContent(), downloadMessage);
   assert.equal(await page.getByRole('progressbar', { name: 'Viewer startup progress' }).isVisible(), true);
   await page.screenshot({ path: `${results}/viewer-startup.png` });
   await page.clock.fastForward(31000);
   await page.screenshot({ path: `${results}/viewer-waiting.png` });
   assert.equal(await page.locator('#viewer-error').isVisible(), false);
-  assert.match(await page.locator('#viewer-message').innerText(), /Downloading/);
+  assert.ok((await page.locator('#viewer-message').innerText()).includes(downloadMessage));
   releaseWasm();
   await page.locator('body[data-workspace-restored="true"]').waitFor({ timeout: 60000 });
   await page.unroute(wasmRoute);
